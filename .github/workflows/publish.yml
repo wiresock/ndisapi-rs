@@ -4,6 +4,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   static-analysis:
     strategy:
@@ -29,8 +32,74 @@ jobs:
           cargo clippy --all-targets --all-features -- -D clippy::all
           cargo test
 
-  publish:
-    needs: static-analysis
+  # Lightweight registry check with no environment, so a version that is
+  # already on crates.io skips publication without waiting for the crates-io
+  # reviewer gate. The release tag is checked here as well, before any
+  # environment approval.
+  check-crates-io:
+    name: Check crates.io for this version
+    runs-on: windows-2022
+    outputs:
+      published: ${{ steps.registry.outputs.published }}
+      version: ${{ steps.registry.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Sanity check tag equals crate version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_version=$(awk -F ' = ' '$1 ~ /^version$/ { gsub(/[\"]/, "", $2); printf("%s",$2); exit; }' Cargo.toml)
+          if [[ "${{ github.ref_name }}" = "$pkg_version" ]]; then
+            echo "GitHub ref ${{ github.ref_name }} equals parsed crate version $pkg_version. Continuing..."
+          else
+            echo "GitHub ref ${{ github.ref_name }} differs from parsed crate version $pkg_version! Aborting..."
+            exit 1
+          fi
+          echo "version=$pkg_version" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this exact version is already published
+        id: registry
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          response="$RUNNER_TEMP/crates-io-version.json"
+          status="$(
+            curl --silent --show-error --location \
+              --retry 3 --retry-all-errors \
+              --header "User-Agent: wiresock/ndisapi-rs publish workflow" \
+              --output "$response" --write-out '%{http_code}' \
+              "https://crates.io/api/v1/crates/ndisapi/${VERSION}"
+          )"
+          case "$status" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              echo "ndisapi ${VERSION} is already published on crates.io; skipping"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              echo "ndisapi ${VERSION} is not on crates.io; publication will use OIDC trusted publishing"
+              ;;
+            *)
+              cat "$response" || true
+              echo "::error::crates.io returned HTTP ${status} for ndisapi ${VERSION}"
+              exit 1
+              ;;
+          esac
+
+  # cargo package builds the crate, which runs dependency build scripts, so it
+  # must not share a job with id-token: write. This crate is Windows-only, so
+  # verification stays on the Windows runner used by the previous publish job.
+  # Cargo.lock is not committed, so the package step does not pass --locked.
+  verify-crate:
+    name: Verify crate package
+    needs: [static-analysis, check-crates-io]
+    if: needs.check-crates-io.outputs.published != 'true'
     runs-on: windows-2022
     steps:
       - name: Checkout
@@ -41,16 +110,71 @@ jobs:
           rustup update --no-self-update stable
           rustup default stable
 
-      - name: Sanity check tag equals crate version
-        shell: bash
+      - name: Verify crates.io package
+        run: cargo package
+
+  # This is the only job that can mint the crates.io OIDC token, so it never
+  # builds: verification happened in verify-crate, and cargo publish
+  # --no-verify only assembles the archive from this same commit.
+  publish:
+    name: Publish to crates.io
+    needs: [check-crates-io, verify-crate]
+    if: needs.check-crates-io.outputs.published != 'true'
+    runs-on: windows-2022
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Update toolchain
         run: |
-          pkg_version=$(awk -F ' = ' '$1 ~ /version/ { gsub(/[\"]/, "", $2); printf("%s",$2); exit; }' Cargo.toml)
-          if [[ "${{ github.ref_name }}" = "$pkg_version" ]]; then
-            echo "GitHub ref ${{ github.ref_name }} equals parsed crate version $pkg_version. Continuing..."
-          else
-            echo "GitHub ref ${{ github.ref_name }} differs from parsed crate version $pkg_version! Aborting..."
-            exit 1
-          fi
+          rustup update --no-self-update stable
+          rustup default stable
+
+      - name: Check whether this exact version is already published
+        id: registry
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-crates-io.outputs.version }}
+        run: |
+          set -euo pipefail
+          response="$RUNNER_TEMP/crates-io-version.json"
+          status="$(
+            curl --silent --show-error --location \
+              --retry 3 --retry-all-errors \
+              --header "User-Agent: wiresock/ndisapi-rs publish workflow" \
+              --output "$response" --write-out '%{http_code}' \
+              "https://crates.io/api/v1/crates/ndisapi/${VERSION}"
+          )"
+          case "$status" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              echo "ndisapi ${VERSION} is already published on crates.io; skipping"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              cat "$response" || true
+              echo "::error::crates.io returned HTTP ${status} for ndisapi ${VERSION}"
+              exit 1
+              ;;
+          esac
+
+      - name: Authenticate to crates.io with OIDC
+        if: steps.registry.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
 
       - name: Publish to crates.io
-        run: cargo publish --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        if: steps.registry.outputs.published == 'false'
+        # The archive was built and verified in verify-crate, which cannot
+        # request an OIDC token. Do not run package build scripts in this job,
+        # where the publication credential is available.
+        run: cargo publish --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
