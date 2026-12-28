@@ -766,7 +766,14 @@ fn fetch_filters_with_cap<const N: usize>(
     res.map_err(|e| format!("Driver IOCTL failed: {e}"))?;
 
     let count = (filter_table.table_size as usize).min(N);
-    Ok(filter_table.static_filters[..count].to_vec())
+    let mut filters = Vec::with_capacity(count);
+    let base = std::ptr::addr_of!(filter_table.static_filters).cast::<StaticFilter>();
+    for i in 0..count {
+        // SAFETY: `StaticFilterTable` is `#[repr(C, packed)]`, so elements are read via
+        // `read_unaligned` within the valid `0..count` (`<= N`) bounds of `static_filters`.
+        filters.push(unsafe { base.add(i).read_unaligned() });
+    }
+    Ok(filters)
 }
 
 fn fetch_filters(
