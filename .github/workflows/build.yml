@@ -52,9 +52,10 @@ jobs:
           rustup component add clippy
       - name: Run cargo static analysis checks
         run: |
-          cargo check
-          cargo clippy -- -D clippy::all
+          cargo check --all-targets
+          cargo clippy --all-targets -- -D clippy::all
           cargo test
+          cargo test --examples
       - name: Build crate
         run: |
           cargo publish --dry-run
