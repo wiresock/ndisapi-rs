@@ -198,3 +198,15 @@ impl Drop for Win32EventNotification {
         }
     }
 }
+
+/// # Safety
+/// `Win32EventNotification` is safe to send between threads because it does not
+/// encompass any thread-specific data (like `std::rc::Rc` or `std::cell::RefCell`)
+/// and does not provide mutable access to its data across different threads
+/// (like `std::sync::Arc`).
+/// The Windows API functions that we're using (`RegisterWaitForSingleObject`,
+/// `UnregisterWaitEx`, and `CloseHandle`) are all thread-safe as per the
+/// Windows API documentation. Our struct only contains raw pointers and handles
+/// that are essentially IDs which can be freely copied and are not tied to a
+/// specific thread. As such, it's safe to implement Send for this type.
+unsafe impl Send for Win32EventNotification {}
