@@ -734,7 +734,9 @@ fn print_help() {
     println!("  cache <on|off>               Enable or disable kernel packet filter cache");
     println!("  flush                        Remove all rules from the filter table");
     println!("  help                         Show this help message");
-    println!("  quit | exit                  Exit (auto-flushes only rules created in this session)");
+    println!(
+        "  quit | exit                  Exit (auto-flushes only rules created in this session)"
+    );
 }
 
 fn print_adapters(adapters: &[NetworkAdapterInfo]) {
@@ -1230,10 +1232,7 @@ mod tests {
                 assert_eq!(rule.protocol, Protocol::Udp);
                 assert_eq!(rule.direction, Direction::Both);
                 assert!(rule.ipv6);
-                assert_eq!(
-                    rule.dst,
-                    Some("2001:4860:4860::8888/128".parse().unwrap())
-                );
+                assert_eq!(rule.dst, Some("2001:4860:4860::8888/128".parse().unwrap()));
                 assert_eq!(rule.dport, Some(PortSpec { start: 53, end: 53 }));
                 assert!(!rule.append_back);
             }
