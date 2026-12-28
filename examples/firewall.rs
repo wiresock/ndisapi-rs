@@ -1,11 +1,15 @@
 //! Interactive console firewall example built on the WinpkFilter kernel static filter API.
 //!
+//! Requires WinpkFilter 3.6.1 or later for dynamic static-filter operations
+//! (`add_packet_filter_front`, `add_packet_filter_back`, `remove_packet_filter`).
+//!
 //! Demonstrates dynamic management of kernel-mode static packet filters:
 //! - Adding and removing `DROP`/`PASS` rules (`add_packet_filter_front`, `add_packet_filter_back`, `remove_packet_filter`)
 //! - Matching IPv4 and IPv6 addresses/CIDR subnets, protocols (TCP, UDP, ICMP, any), and port ranges
 //! - Inspecting active rules and per-rule hit statistics (`get_packet_filter_table`, `get_packet_filter_table_reset_stats`)
 //! - Toggling the kernel packet filter cache (`enable_packet_filter_cache`, `disable_packet_filter_cache`)
-//! - Automatic filter table cleanup on exit or Ctrl+C (unless `--keep-rules` is specified)
+//! - Safe cleanup on exit or Ctrl+C: refuses to touch a non-empty global filter table unless
+//!   `--allow-existing` is passed, and only auto-flushes rules created during this session.
 
 use clap::Parser;
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
@@ -21,6 +25,7 @@ use ndisapi::{
 use prettytable::{row, Table};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 use windows::{
     core::Result,
     Win32::Networking::WinSock::{IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0},
@@ -31,22 +36,50 @@ const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMPV6: u8 = 58;
 
-/// Maximum number of static filters fetched at once for display.
-const MAX_FILTERS: usize = 256;
+/// Tiered heap-allocated capacities for querying the driver's static filter table.
+const SMALL_FILTER_TABLE_CAP: usize = 256;
+const LARGE_FILTER_TABLE_CAP: usize = 1024;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "firewall",
-    about = "Interactive console firewall using the WinpkFilter static filter API"
+    about = "Interactive console firewall using the WinpkFilter static filter API (requires WinpkFilter 3.6.1+)"
 )]
 struct Cli {
     /// Default 1-based network interface index (omit to apply rules to all adapters)
     #[arg(short, long)]
     interface_index: Option<usize>,
 
-    /// Keep active firewall rules in the driver after exiting (default: flush on exit/Ctrl+C)
+    /// Keep active firewall rules in the driver after exiting (default: flush rules added in this session)
     #[arg(short, long, default_value_t = false)]
     keep_rules: bool,
+
+    /// Allow starting when the driver's global static filter table is already non-empty (disables auto-flush on exit)
+    #[arg(long, default_value_t = false)]
+    allow_existing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionState {
+    started_non_empty: bool,
+    keep_rules: bool,
+    modified: bool,
+    shutting_down: bool,
+}
+
+impl SessionState {
+    fn new(started_non_empty: bool, keep_rules: bool) -> Self {
+        Self {
+            started_non_empty,
+            keep_rules,
+            modified: false,
+            shutting_down: false,
+        }
+    }
+
+    fn should_auto_flush(&self) -> bool {
+        !self.started_non_empty && !self.keep_rules && self.modified
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,9 +284,7 @@ fn parse_rule(action: RuleAction, args: &[&str]) -> std::result::Result<RuleSpec
         idx += 1;
     }
 
-    if (sport.is_some() || dport.is_some())
-        && !matches!(protocol, Protocol::Tcp | Protocol::Udp)
-    {
+    if (sport.is_some() || dport.is_some()) && !matches!(protocol, Protocol::Tcp | Protocol::Udp) {
         return Err("--sport and --dport can only be used with tcp or udp".to_string());
     }
 
@@ -703,7 +734,7 @@ fn print_help() {
     println!("  cache <on|off>               Enable or disable kernel packet filter cache");
     println!("  flush                        Remove all rules from the filter table");
     println!("  help                         Show this help message");
-    println!("  quit | exit                  Exit (flushes rules unless --keep-rules)");
+    println!("  quit | exit                  Exit (auto-flushes only rules created in this session)");
 }
 
 fn print_adapters(adapters: &[NetworkAdapterInfo]) {
@@ -720,32 +751,57 @@ fn print_adapters(adapters: &[NetworkAdapterInfo]) {
     table.printstd();
 }
 
+fn fetch_filters_with_cap<const N: usize>(
+    driver: &Ndisapi,
+    reset_stats: bool,
+) -> std::result::Result<Vec<StaticFilter>, String> {
+    let mut filter_table = Box::new(StaticFilterTable::<N>::new());
+    let res = if reset_stats {
+        driver.get_packet_filter_table_reset_stats(&mut filter_table)
+    } else {
+        driver.get_packet_filter_table(&mut filter_table)
+    };
+    res.map_err(|e| format!("Driver IOCTL failed: {e}"))?;
+
+    let count = (filter_table.table_size as usize).min(N);
+    Ok(filter_table.static_filters[..count].to_vec())
+}
+
+fn fetch_filters(
+    driver: &Ndisapi,
+    reset_stats: bool,
+) -> std::result::Result<Vec<StaticFilter>, String> {
+    let table_size = driver
+        .get_packet_filter_table_size()
+        .map_err(|e| format!("Failed to query filter table size: {e}"))?;
+
+    if table_size == 0 {
+        return Ok(Vec::new());
+    }
+
+    if table_size <= SMALL_FILTER_TABLE_CAP {
+        fetch_filters_with_cap::<SMALL_FILTER_TABLE_CAP>(driver, reset_stats)
+    } else if table_size <= LARGE_FILTER_TABLE_CAP {
+        fetch_filters_with_cap::<LARGE_FILTER_TABLE_CAP>(driver, reset_stats)
+    } else {
+        Err(format!(
+            "Driver filter table contains {table_size} rules, which exceeds this example's maximum buffer capacity of {LARGE_FILTER_TABLE_CAP} rules."
+        ))
+    }
+}
+
 fn fetch_and_print_rules(
     driver: &Ndisapi,
     adapters: &[NetworkAdapterInfo],
     reset_stats: bool,
     stats_only: bool,
-) -> Result<()> {
-    let table_size = driver.get_packet_filter_table_size()?;
-    if table_size == 0 {
+) -> std::result::Result<(), String> {
+    let filters = fetch_filters(driver, reset_stats)?;
+    if filters.is_empty() {
         println!("Filter table is empty.");
         return Ok(());
     }
 
-    if table_size > MAX_FILTERS {
-        println!(
-            "Warning: driver has {table_size} rules; displaying the first {MAX_FILTERS} rules."
-        );
-    }
-
-    let mut filter_table = Box::new(StaticFilterTable::<MAX_FILTERS>::new());
-    if reset_stats {
-        driver.get_packet_filter_table_reset_stats(&mut filter_table)?;
-    } else {
-        driver.get_packet_filter_table(&mut filter_table)?;
-    }
-
-    let count = (filter_table.table_size as usize).min(MAX_FILTERS);
     let mut table = Table::new();
     if stats_only {
         table.add_row(row![
@@ -775,8 +831,7 @@ fn fetch_and_print_rules(
         ]);
     }
 
-    for i in 0..count {
-        let filter = filter_table.static_filters[i];
+    for (i, &filter) in filters.iter().enumerate() {
         let handle = filter.adapter_handle;
         let dir = format_direction(filter.direction_flags);
         let action = format_action(filter.filter_action);
@@ -843,15 +898,59 @@ fn resolve_adapter_handle(
     }
 }
 
+/// Synchronized shutdown cleanup used by both normal exit and the Ctrl+C handler.
+/// Returns the process exit code (0 on success, 1 if flushing the filter table failed).
+fn cleanup_on_exit(state: &SessionState, driver: Option<&Ndisapi>, via_ctrlc: bool) -> i32 {
+    let prefix = if via_ctrlc { "Ctrl+C received: " } else { "" };
+
+    if !state.should_auto_flush() {
+        if state.started_non_empty {
+            println!("{prefix}preserving pre-existing filter table (--allow-existing).");
+        } else if state.keep_rules {
+            println!("{prefix}preserving active rules (--keep-rules).");
+        } else {
+            println!("{prefix}no rules were modified; exiting.");
+        }
+        return 0;
+    }
+
+    let flush_result = match driver {
+        Some(drv) => drv.reset_packet_filter_table(),
+        None => Ndisapi::new("NDISRD").and_then(|drv| drv.reset_packet_filter_table()),
+    };
+
+    match flush_result {
+        Ok(()) => {
+            println!("{prefix}filter table flushed. Goodbye.");
+            0
+        }
+        Err(e) => {
+            eprintln!("{prefix}ERROR: failed to flush filter table on exit: {e}");
+            1
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let driver =
-        Ndisapi::new("NDISRD").expect("WinpkFilter driver could not be loaded (run as Admin)");
+    let driver = Ndisapi::new("NDISRD").expect("WinpkFilter driver could not be loaded");
     println!(
         "Detected Windows Packet Filter version {}",
         driver.get_version()?
     );
+
+    let initial_table_size = driver.get_packet_filter_table_size()?;
+    let started_non_empty = initial_table_size > 0;
+    if started_non_empty && !cli.allow_existing {
+        eprintln!(
+            "Refusing to start: the WinpkFilter global static filter table already contains {initial_table_size} rule(s) (possibly owned by another application)."
+        );
+        eprintln!(
+            "Re-run with --allow-existing to inspect or modify the existing table without auto-flushing on exit."
+        );
+        std::process::exit(1);
+    }
 
     let adapters = driver.get_tcpip_bound_adapters_info()?;
     let default_handle = match cli.interface_index {
@@ -875,26 +974,34 @@ fn main() -> Result<()> {
         }
     };
 
-    let keep_rules = cli.keep_rules;
+    let session = Arc::new(Mutex::new(SessionState::new(
+        started_non_empty,
+        cli.keep_rules,
+    )));
+
+    let ctrlc_session = Arc::clone(&session);
     ctrlc::set_handler(move || {
-        println!();
-        if !keep_rules {
-            if let Ok(drv) = Ndisapi::new("NDISRD") {
-                let _ = drv.reset_packet_filter_table();
-                println!("Ctrl+C received: filter table flushed.");
-            }
-        } else {
-            println!("Ctrl+C received: keeping active rules (--keep-rules).");
+        let mut guard = ctrlc_session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutting_down {
+            return;
         }
-        std::process::exit(0);
+        guard.shutting_down = true;
+        println!();
+        let exit_code = cleanup_on_exit(&guard, None, true);
+        // Exit while still holding the session lock so no main-thread mutation can run afterward.
+        std::process::exit(exit_code);
     })
     .expect("Failed to install Ctrl+C handler");
 
     println!("Interactive console firewall ready. Type 'help' for commands.");
-    if keep_rules {
+    if started_non_empty {
+        println!(
+            "Note: {initial_table_size} pre-existing rule(s) detected (--allow-existing); auto-flush on exit is disabled."
+        );
+    } else if cli.keep_rules {
         println!("Note: --keep-rules is active; rules will remain loaded after exit.");
     } else {
-        println!("Safety: rules will be flushed automatically on 'quit' or Ctrl+C.");
+        println!("Safety: rules added in this session will be flushed automatically on 'quit' or Ctrl+C.");
     }
 
     let stdin = io::stdin();
@@ -927,23 +1034,24 @@ fn main() -> Result<()> {
             Command::Help => print_help(),
             Command::Adapters => print_adapters(&adapters),
             Command::List => {
-                if let Err(e) = fetch_and_print_rules(&driver, &adapters, false, false) {
-                    eprintln!("Failed to read filter table: {e}");
+                if let Err(msg) = fetch_and_print_rules(&driver, &adapters, false, false) {
+                    eprintln!("Failed to read filter table: {msg}");
                 }
             }
             Command::AddRule(rule) => {
-                let handle = match resolve_adapter_handle(
-                    rule.adapter_index,
-                    default_handle,
-                    &adapters,
-                ) {
-                    Ok(h) => h,
-                    Err(msg) => {
-                        eprintln!("Error: {msg}");
-                        continue;
-                    }
-                };
+                let handle =
+                    match resolve_adapter_handle(rule.adapter_index, default_handle, &adapters) {
+                        Ok(h) => h,
+                        Err(msg) => {
+                            eprintln!("Error: {msg}");
+                            continue;
+                        }
+                    };
                 let filter = build_static_filter(&rule, handle);
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    break;
+                }
                 let res = if rule.append_back {
                     driver.add_packet_filter_back(&filter)
                 } else {
@@ -951,19 +1059,29 @@ fn main() -> Result<()> {
                 };
                 match res {
                     Ok(()) => {
+                        guard.modified = true;
                         let pos = if rule.append_back { "back" } else { "front" };
                         println!("Rule added at {pos} of filter table.");
                     }
                     Err(e) => eprintln!("Failed to add rule: {e}"),
                 }
             }
-            Command::Delete(index) => match driver.remove_packet_filter(index) {
-                Ok(()) => println!("Removed rule #{index}."),
-                Err(e) => eprintln!("Failed to remove rule #{index}: {e}"),
-            },
+            Command::Delete(index) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    break;
+                }
+                match driver.remove_packet_filter(index) {
+                    Ok(()) => {
+                        guard.modified = true;
+                        println!("Removed rule #{index}.");
+                    }
+                    Err(e) => eprintln!("Failed to remove rule #{index}: {e}"),
+                }
+            }
             Command::Stats { reset } => {
-                if let Err(e) = fetch_and_print_rules(&driver, &adapters, reset, true) {
-                    eprintln!("Failed to read filter stats: {e}");
+                if let Err(msg) = fetch_and_print_rules(&driver, &adapters, reset, true) {
+                    eprintln!("Failed to read filter stats: {msg}");
                 }
             }
             Command::Cache(enable) => {
@@ -980,22 +1098,30 @@ fn main() -> Result<()> {
                     Err(e) => eprintln!("Failed to update filter cache state: {e}"),
                 }
             }
-            Command::Flush => match driver.reset_packet_filter_table() {
-                Ok(()) => println!("Filter table flushed."),
-                Err(e) => eprintln!("Failed to flush filter table: {e}"),
-            },
+            Command::Flush => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    break;
+                }
+                match driver.reset_packet_filter_table() {
+                    Ok(()) => {
+                        guard.modified = true;
+                        println!("Filter table flushed.");
+                    }
+                    Err(e) => eprintln!("Failed to flush filter table: {e}"),
+                }
+            }
             Command::Quit => break,
         }
     }
 
-    if !keep_rules {
-        if let Err(e) = driver.reset_packet_filter_table() {
-            eprintln!("Warning: failed to flush filter table on exit: {e}");
-        } else {
-            println!("Filter table flushed. Goodbye.");
+    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.shutting_down {
+        guard.shutting_down = true;
+        let exit_code = cleanup_on_exit(&guard, Some(&driver), false);
+        if exit_code != 0 {
+            std::process::exit(exit_code);
         }
-    } else {
-        println!("Exiting with rules preserved (--keep-rules).");
     }
 
     Ok(())
@@ -1004,6 +1130,26 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_auto_flush_policy() {
+        // Fresh table, not keeping rules, modified -> auto-flush
+        let mut s = SessionState::new(false, false);
+        assert!(!s.should_auto_flush());
+        s.modified = true;
+        assert!(s.should_auto_flush());
+
+        // Fresh table, --keep-rules -> never auto-flush
+        let mut s_keep = SessionState::new(false, true);
+        s_keep.modified = true;
+        assert!(!s_keep.should_auto_flush());
+
+        // Pre-existing table (--allow-existing) -> never auto-flush even if modified
+        let mut s_existing = SessionState::new(true, false);
+        assert!(!s_existing.should_auto_flush());
+        s_existing.modified = true;
+        assert!(!s_existing.should_auto_flush());
+    }
 
     #[test]
     fn parse_basic_commands() {

@@ -19,9 +19,9 @@ Windows Packet Filter (WinpkFilter) is a high-performance, lightweight packet fi
 
 ## Dependencies
 
-- Rust 1.89 or later
-- Windows 7, 8, 10, or 11
-- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed
+- Rust 1.89 or later for the library (Rust 1.91 or later to build examples)
+- Windows 10 or 11
+- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed (3.6.1 or later required for dynamic static-filter operations such as `add_packet_filter_*`, `insert_packet_filter`, and `remove_packet_filter`)
 
 ## Installation
 
@@ -65,7 +65,7 @@ For more examples and in-depth usage, check out the [documentation](https://docs
 
 ## Examples
 
-Run any example from the repository root with `cargo run --example <name>` (Administrator privileges are required to open the WinpkFilter driver):
+Run any example from the repository root with `cargo run --example <name>`:
 
 - `listadapters` — Enumerate TCP/IP-bound network adapters, MAC addresses, MTU, filter flags, and driver parameters.
 - `passthru` — Single-packet synchronous pass-through with packet inspection.
@@ -74,7 +74,7 @@ Run any example from the repository root with `cargo run --example <name>` (Admi
 - `async-packthru` — Asynchronous batched packet pass-through with live statistics table.
 - `unsorted-packthru` — Unsorted multi-adapter packet pass-through.
 - `filter` — Preconfigured static kernel filter scenarios (DNS, HTTP, ICMP, ARP, host blocking).
-- `firewall` — Interactive console firewall built on the kernel static filter API (dynamic `block`/`allow` rules for IPv4/IPv6 CIDR and port ranges, live per-rule hit counters, filter cache control, and automatic cleanup on exit).
+- `firewall` — Interactive console firewall built on the kernel static filter API (requires WinpkFilter 3.6.1+; dynamic `block`/`allow` rules for IPv4/IPv6 CIDR and port ranges, live per-rule hit counters, filter cache control, and safe cleanup on exit).
 
 ### Interactive Firewall Example
 

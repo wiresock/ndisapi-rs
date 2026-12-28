@@ -113,19 +113,23 @@ fn main() -> Result<()> {
                     ras_links.get_number_of_links()
                 );
 
-                for k in 0..ras_links.get_number_of_links() {
+                for (k, ras_link) in ras_links
+                    .ras_links
+                    .iter()
+                    .take(ras_links.get_number_of_links())
+                    .enumerate()
+                {
                     println!(
                         "\t{}) LinkSpeed = {} MTU = {}",
                         k,
-                        ras_links.ras_links[k].get_link_speed(),
-                        ras_links.ras_links[k].get_maximum_total_size()
+                        ras_link.get_link_speed(),
+                        ras_link.get_maximum_total_size()
                     );
 
                     let local_mac_address =
-                        MacAddress::from_slice(ras_links.ras_links[k].get_local_address()).unwrap();
+                        MacAddress::from_slice(ras_link.get_local_address()).unwrap();
                     let remote_mac_address =
-                        MacAddress::from_slice(ras_links.ras_links[k].get_remote_address())
-                            .unwrap();
+                        MacAddress::from_slice(ras_link.get_remote_address()).unwrap();
 
                     println!("\t\tLocal MAC:\t {local_mac_address}");
 
@@ -135,27 +139,27 @@ fn main() -> Result<()> {
                         // Windows Vista and later offsets are used
                         println!(
                             "\t\tIP address:\t {}.{}.{}.{} mask {}.{}.{}.{}",
-                            ras_links.ras_links[k].get_protocol_buffer()[584],
-                            ras_links.ras_links[k].get_protocol_buffer()[585],
-                            ras_links.ras_links[k].get_protocol_buffer()[586],
-                            ras_links.ras_links[k].get_protocol_buffer()[587],
-                            ras_links.ras_links[k].get_protocol_buffer()[588],
-                            ras_links.ras_links[k].get_protocol_buffer()[589],
-                            ras_links.ras_links[k].get_protocol_buffer()[590],
-                            ras_links.ras_links[k].get_protocol_buffer()[591],
+                            ras_link.get_protocol_buffer()[584],
+                            ras_link.get_protocol_buffer()[585],
+                            ras_link.get_protocol_buffer()[586],
+                            ras_link.get_protocol_buffer()[587],
+                            ras_link.get_protocol_buffer()[588],
+                            ras_link.get_protocol_buffer()[589],
+                            ras_link.get_protocol_buffer()[590],
+                            ras_link.get_protocol_buffer()[591],
                         );
                     } else {
                         // IP v.6
                         println!(
                             "\t\tIPv6 address (without prefix):\t {:02X}{:02X}:{:02X}{:02X}:{:02X}{:02X}:{:02X}{:02X}",
-                            ras_links.ras_links[k].get_protocol_buffer()[588],
-                            ras_links.ras_links[k].get_protocol_buffer()[589],
-                            ras_links.ras_links[k].get_protocol_buffer()[590],
-                            ras_links.ras_links[k].get_protocol_buffer()[591],
-                            ras_links.ras_links[k].get_protocol_buffer()[592],
-                            ras_links.ras_links[k].get_protocol_buffer()[593],
-                            ras_links.ras_links[k].get_protocol_buffer()[594],
-                            ras_links.ras_links[k].get_protocol_buffer()[595],
+                            ras_link.get_protocol_buffer()[588],
+                            ras_link.get_protocol_buffer()[589],
+                            ras_link.get_protocol_buffer()[590],
+                            ras_link.get_protocol_buffer()[591],
+                            ras_link.get_protocol_buffer()[592],
+                            ras_link.get_protocol_buffer()[593],
+                            ras_link.get_protocol_buffer()[594],
+                            ras_link.get_protocol_buffer()[595],
                         );
                     }
                 }
