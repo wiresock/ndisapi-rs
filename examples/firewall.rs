@@ -12,7 +12,8 @@
 //!   exclusive use of the driver's global static filter table during the session, refuses to
 //!   start if the table is already non-empty unless `--allow-existing` is passed, and resets the
 //!   global table on exit only when this session modified it and neither `--keep-rules` nor
-//!   `--allow-existing` was specified.
+//!   `--allow-existing` was specified. A packet filter cache that this session turned off is
+//!   turned back on in every case; the driver has no call to query the state it had before.
 
 use clap::Parser;
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
@@ -75,6 +76,7 @@ struct SessionState {
     allow_existing: bool,
     keep_rules: bool,
     modified: bool,
+    cache_disabled: bool,
     shutting_down: bool,
 }
 
@@ -85,6 +87,7 @@ impl SessionState {
             allow_existing,
             keep_rules,
             modified: false,
+            cache_disabled: false,
             shutting_down: false,
         }
     }
@@ -755,6 +758,7 @@ fn print_help() {
     println!("  del <index>                  Remove rule by 0-based index");
     println!("  stats [reset]                Show per-rule hit counters (optionally reset)");
     println!("  cache <on|off>               Enable or disable kernel packet filter cache");
+    println!("                               (re-enabled on exit if left off by this session)");
     println!("  flush                        Remove all rules from the filter table");
     println!("  help                         Show this help message");
     println!(
@@ -933,16 +937,38 @@ fn resolve_adapter_handle(
 ///
 /// The driver is updated before anything is printed, so a blocked or closed console cannot delay
 /// or skip the cleanup, and output errors are ignored for the same reason.
-/// Returns the process exit code (0 on success, 1 if flushing the filter table failed).
+/// Returns the process exit code (0 on success, 1 if any driver call failed).
 fn cleanup_on_exit(state: &SessionState, driver: Option<&Ndisapi>, prefix: &str) -> i32 {
-    let flush_result = state.should_auto_flush().then(|| match driver {
-        Some(drv) => drv.reset_packet_filter_table(),
-        None => Ndisapi::new("NDISRD").and_then(|drv| drv.reset_packet_filter_table()),
-    });
+    let on_driver = |op: fn(&Ndisapi) -> Result<()>| match driver {
+        Some(drv) => op(drv),
+        None => Ndisapi::new("NDISRD").and_then(|drv| op(&drv)),
+    };
+
+    let flush_result = state
+        .should_auto_flush()
+        .then(|| on_driver(Ndisapi::reset_packet_filter_table));
+    // The cache switch is not a rule, so it is undone regardless of --keep-rules/--allow-existing.
+    let cache_result = state
+        .cache_disabled
+        .then(|| on_driver(Ndisapi::enable_packet_filter_cache));
 
     if !prefix.is_empty() {
         // Move off the interactive prompt line.
         let _ = writeln!(io::stdout());
+    }
+    let mut exit_code = 0;
+    match cache_result {
+        None => {}
+        Some(Ok(())) => {
+            let _ = writeln!(io::stdout(), "{prefix}packet filter cache re-enabled.");
+        }
+        Some(Err(e)) => {
+            exit_code = 1;
+            let _ = writeln!(
+                io::stderr(),
+                "{prefix}ERROR: failed to re-enable packet filter cache on exit: {e}"
+            );
+        }
     }
     match flush_result {
         None => {
@@ -954,20 +980,19 @@ fn cleanup_on_exit(state: &SessionState, driver: Option<&Ndisapi>, prefix: &str)
                 "no rules were modified; exiting."
             };
             let _ = writeln!(io::stdout(), "{prefix}{reason}");
-            0
         }
         Some(Ok(())) => {
             let _ = writeln!(io::stdout(), "{prefix}filter table flushed. Goodbye.");
-            0
         }
         Some(Err(e)) => {
+            exit_code = 1;
             let _ = writeln!(
                 io::stderr(),
                 "{prefix}ERROR: failed to flush filter table on exit: {e}"
             );
-            1
         }
     }
+    exit_code
 }
 
 /// Runs the exit cleanup on the main thread: explicitly through `finish` on normal exit, or from
@@ -1188,7 +1213,7 @@ fn main() -> Result<()> {
                 }
             }
             Command::Cache(enable) => {
-                let guard = lock_session(session);
+                let mut guard = lock_session(session);
                 if guard.shutting_down {
                     break;
                 }
@@ -1197,6 +1222,9 @@ fn main() -> Result<()> {
                 } else {
                     driver.disable_packet_filter_cache()
                 };
+                if res.is_ok() {
+                    guard.cache_disabled = !enable;
+                }
                 drop(guard);
                 match res {
                     Ok(()) => println!(
