@@ -1007,6 +1007,7 @@ impl RasLinkInformation {
 /// A Rust equivalent for the [_RAS_LINKS](https://www.ntkernel.com/docs/windows-packet-filter-documentation/structures/_ras_links/) structure.
 /// Note that this struct may be too large to be allocated on the stack in Rust and may result in a stack overflow.
 #[repr(C, packed)]
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 #[derive(Debug, Copy, Clone)]
 pub struct RasLinks {
     /// The number of RAS links in the array.
@@ -1015,6 +1016,7 @@ pub struct RasLinks {
     pub ras_links: [RasLinkInformation; RAS_LINKS_MAX],
 }
 
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 impl Default for RasLinks {
     /// Returns a zero-initialized instance of `RasLinks`.
     ///

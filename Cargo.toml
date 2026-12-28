@@ -1,6 +1,6 @@
 [package]
 name = "ndisapi"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 authors = ["Vadim Smirnov <vadim@ntkernel.com>"]
 description = "Rust crate for interacting with the Windows Packet Filter driver (NDISAPI)"
@@ -14,13 +14,13 @@ default-target = "x86_64-pc-windows-msvc"
 targets = ["x86_64-pc-windows-msvc"]
 
 [dependencies]
-bitflags = "2.10.0"
-futures = "0.3.30"
-uuid = { version = "1.19.0", features = ["v4", "serde", "v6"] }
+bitflags = "2.13.2"
+futures = "0.3.34"
+uuid = { version = "1.30.0", features = ["v4", "serde", "v6"] }
 ipnetwork = "0.21.1"
 
 [dependencies.windows]
-version = "0.62.2"
+version = "0.101.0"
 features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -37,8 +37,13 @@ features = [
 [dev-dependencies]
 clap = { version = "4.5.53", features = ["derive"] }
 ctrlc = "3.4.4"
-futures = "0.3.30"
+futures = "0.3.34"
 tokio = { version = "1.36.0", features = ["full"] }
-smoltcp = "0.12.0"
+smoltcp = "0.14.0"
 prettytable-rs = "0.10.0"
 crossterm = "0.29.0"
+
+# Same crate as in [dependencies]; adds the console API needed only by the firewall example.
+[dev-dependencies.windows]
+version = "0.101.0"
+features = ["Win32_System_Console"]

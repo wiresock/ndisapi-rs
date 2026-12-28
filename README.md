@@ -1,8 +1,9 @@
 # NDISAPI
 
+[![Build](https://github.com/wiresock/ndisapi-rs/actions/workflows/build.yml/badge.svg)](https://github.com/wiresock/ndisapi-rs/actions/workflows/build.yml)
 [![Crates.io](https://img.shields.io/crates/v/ndisapi.svg)](https://crates.io/crates/ndisapi)
 [![Documentation](https://docs.rs/ndisapi/badge.svg)](https://docs.rs/ndisapi)
-[![License](https://img.shields.io/crates/l/ndisapi)](https://github.com/wiresock/ndisapi/blob/main/LICENSE)
+[![License](https://img.shields.io/crates/l/ndisapi)](https://github.com/wiresock/ndisapi-rs/blob/main/LICENSE)
 
 NDISAPI is a Rust crate for interacting with the [Windows Packet Filter](https://www.ntkernel.com/windows-packet-filter/) driver. It provides an easy-to-use, safe, and efficient interface to efficiently filter (inspect and modify) raw network packets at the NDIS level of the network stack with minimal impact on network activity.
 
@@ -18,9 +19,9 @@ Windows Packet Filter (WinpkFilter) is a high-performance, lightweight packet fi
 
 ## Dependencies
 
-- Rust 1.58.0 or later
-- Windows 7, 8, 10, or 11
-- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed
+- Rust 1.89 or later for the library (Rust 1.91 or later to build examples)
+- Windows 10 or 11
+- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed (3.6.1 or later required for dynamic static-filter operations such as `add_packet_filter_*`, `insert_packet_filter`, and `remove_packet_filter`)
 
 ## Installation
 
@@ -28,7 +29,7 @@ Add the following to your `Cargo.toml` file:
 
 ```toml
 [dependencies]
-ndisapi = "0.7.0"
+ndisapi = "0.8.0"
 ```
 
 ## Usage
@@ -61,6 +62,38 @@ fn main() {
 ```
 
 For more examples and in-depth usage, check out the [documentation](https://docs.rs/ndisapi).
+
+## Examples
+
+Run any example from the repository root with `cargo run --example <name>`:
+
+- `listadapters` — Enumerate TCP/IP-bound network adapters, MAC addresses, MTU, filter flags, and driver parameters.
+- `passthru` — Single-packet synchronous pass-through with packet inspection.
+- `async-passthru` — Asynchronous single-packet pass-through using Tokio.
+- `packthru` — Batched synchronous packet pass-through using `read_packets` / `send_packets_*`.
+- `async-packthru` — Asynchronous batched packet pass-through with live statistics table.
+- `unsorted-packthru` — Unsorted multi-adapter packet pass-through.
+- `filter` — Preconfigured static kernel filter scenarios (DNS, HTTP, ICMP, ARP, host blocking).
+- `firewall` — Interactive console firewall built on the kernel static filter API (requires WinpkFilter 3.6.1+; dynamic `block`/`allow` rules for IPv4/IPv6 CIDR and port ranges, live per-rule hit counters, filter cache control, and safe cleanup on exit).
+
+### Interactive Firewall Example
+
+```bash
+cargo run --example firewall
+```
+
+```text
+firewall> adapters
+firewall> block tcp out --dport 443 --dst 93.184.216.34
+firewall> allow udp both --dport 53
+firewall> block icmp in --src 10.0.0.0/8
+firewall> list
+firewall> stats
+firewall> del 0
+firewall> quit
+```
+
+`tcp`, `udp` and `icmp` rules match IPv4 only unless `--ipv6` or an IPv6 address is given; add the rule a second time with `--ipv6` to cover both. If the session modified the filter table, exiting clears the whole table, not only the rules added in that session, unless `--keep-rules` or `--allow-existing` was passed.
 
 ## Demo
 
@@ -121,5 +154,4 @@ Press ENTER to exit
 
 ## License
 
-This project is licensed under the Apache License 2.0. See [LICENSE](https://github.com/wiresock/ndisapi/blob/main/LICENSE) for details.
-
+This project is licensed under the Apache License 2.0. See [LICENSE](https://github.com/wiresock/ndisapi-rs/blob/main/LICENSE) for details.

@@ -49,12 +49,16 @@ jobs:
         run: |
           rustup update --no-self-update ${{ matrix.rust }}
           rustup default ${{ matrix.rust }}
-          rustup component add clippy
-      - name: Run cargo static analysis checks
-        run: |
-          cargo check
-          cargo clippy -- -D clippy::all
-          cargo test
+          rustup component add clippy rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Cargo check
+        run: cargo check --all-targets
+      - name: Cargo clippy
+        run: cargo clippy --all-targets -- -D clippy::all
+      - name: Cargo test
+        run: cargo test
+      - name: Cargo test examples
+        run: cargo test --examples
       - name: Build crate
-        run: |
-          cargo publish --dry-run
+        run: cargo publish --dry-run

@@ -132,8 +132,8 @@ impl Win32EventNotification {
     /// Register for Win32 event notifications.
     fn new(win32_event: HANDLE, cb: Win32EventCallback) -> Result<Self> {
         // Defining the global callback function for the Win32 event.
-        unsafe extern "system" fn global_callback(caller_context: *mut c_void, time_out: bool) {
-            (**(caller_context as *mut Win32EventCallback))(time_out)
+        unsafe extern "system" fn global_callback(caller_context: *mut c_void, time_out: u8) {
+            (**(caller_context as *mut Win32EventCallback))(time_out != 0)
         }
 
         let callback = Box::into_raw(Box::new(cb)); // Creating a raw pointer to the callback function.
