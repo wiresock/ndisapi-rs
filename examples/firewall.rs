@@ -8,8 +8,10 @@
 //! - Matching IPv4 and IPv6 addresses/CIDR subnets, protocols (TCP, UDP, ICMP, any), and port ranges
 //! - Inspecting active rules and per-rule hit statistics (`get_packet_filter_table`, `get_packet_filter_table_reset_stats`)
 //! - Toggling the kernel packet filter cache (`enable_packet_filter_cache`, `disable_packet_filter_cache`)
-//! - Safe cleanup on exit or Ctrl+C: refuses to touch a non-empty global filter table unless
-//!   `--allow-existing` is passed, and only auto-flushes rules created during this session.
+//! - Safe cleanup on exit or Ctrl+C: assumes exclusive use of the driver's global static filter
+//!   table during the session, refuses to start if the table is already non-empty unless
+//!   `--allow-existing` is passed, and resets the global table on exit only when this session
+//!   modified it and neither `--keep-rules` nor `--allow-existing` was specified.
 
 use clap::Parser;
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
@@ -43,7 +45,7 @@ const LARGE_FILTER_TABLE_CAP: usize = 1024;
 #[derive(Parser, Debug)]
 #[command(
     name = "firewall",
-    about = "Interactive console firewall using the WinpkFilter static filter API (requires WinpkFilter 3.6.1+)"
+    about = "Interactive console firewall using the WinpkFilter static filter API (requires WinpkFilter 3.6.1+; assumes exclusive use of the global filter table)"
 )]
 struct Cli {
     /// Default 1-based network interface index (omit to apply rules to all adapters)
@@ -62,15 +64,17 @@ struct Cli {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionState {
     started_non_empty: bool,
+    allow_existing: bool,
     keep_rules: bool,
     modified: bool,
     shutting_down: bool,
 }
 
 impl SessionState {
-    fn new(started_non_empty: bool, keep_rules: bool) -> Self {
+    fn new(started_non_empty: bool, allow_existing: bool, keep_rules: bool) -> Self {
         Self {
             started_non_empty,
+            allow_existing,
             keep_rules,
             modified: false,
             shutting_down: false,
@@ -78,7 +82,7 @@ impl SessionState {
     }
 
     fn should_auto_flush(&self) -> bool {
-        !self.started_non_empty && !self.keep_rules && self.modified
+        !self.allow_existing && !self.started_non_empty && !self.keep_rules && self.modified
     }
 }
 
@@ -913,8 +917,8 @@ fn cleanup_on_exit(state: &SessionState, driver: Option<&Ndisapi>, via_ctrlc: bo
     let prefix = if via_ctrlc { "Ctrl+C received: " } else { "" };
 
     if !state.should_auto_flush() {
-        if state.started_non_empty {
-            println!("{prefix}preserving pre-existing filter table (--allow-existing).");
+        if state.allow_existing || state.started_non_empty {
+            println!("{prefix}preserving filter table (--allow-existing).");
         } else if state.keep_rules {
             println!("{prefix}preserving active rules (--keep-rules).");
         } else {
@@ -985,6 +989,7 @@ fn main() -> Result<()> {
 
     let session = Arc::new(Mutex::new(SessionState::new(
         started_non_empty,
+        cli.allow_existing,
         cli.keep_rules,
     )));
 
@@ -1003,14 +1008,20 @@ fn main() -> Result<()> {
     .expect("Failed to install Ctrl+C handler");
 
     println!("Interactive console firewall ready. Type 'help' for commands.");
-    if started_non_empty {
-        println!(
-            "Note: {initial_table_size} pre-existing rule(s) detected (--allow-existing); auto-flush on exit is disabled."
-        );
+    if cli.allow_existing {
+        if started_non_empty {
+            println!(
+                "Note: {initial_table_size} pre-existing rule(s) detected (--allow-existing); auto-flush on exit is disabled."
+            );
+        } else {
+            println!("Note: --allow-existing is active; auto-flush on exit is disabled.");
+        }
     } else if cli.keep_rules {
         println!("Note: --keep-rules is active; rules will remain loaded after exit.");
     } else {
-        println!("Safety: rules added in this session will be flushed automatically on 'quit' or Ctrl+C.");
+        println!(
+            "Safety: assumes exclusive use of the global filter table; auto-flush resets it on 'quit' or Ctrl+C if modified."
+        );
     }
 
     let stdin = io::stdin();
@@ -1089,11 +1100,23 @@ fn main() -> Result<()> {
                 }
             }
             Command::Stats { reset } => {
-                if let Err(msg) = fetch_and_print_rules(&driver, &adapters, reset, true) {
+                if reset {
+                    let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.shutting_down {
+                        break;
+                    }
+                    if let Err(msg) = fetch_and_print_rules(&driver, &adapters, true, true) {
+                        eprintln!("Failed to read filter stats: {msg}");
+                    }
+                } else if let Err(msg) = fetch_and_print_rules(&driver, &adapters, false, true) {
                     eprintln!("Failed to read filter stats: {msg}");
                 }
             }
             Command::Cache(enable) => {
+                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    break;
+                }
                 let res = if enable {
                     driver.enable_packet_filter_cache()
                 } else {
@@ -1143,18 +1166,24 @@ mod tests {
     #[test]
     fn session_auto_flush_policy() {
         // Fresh table, not keeping rules, modified -> auto-flush
-        let mut s = SessionState::new(false, false);
+        let mut s = SessionState::new(false, false, false);
         assert!(!s.should_auto_flush());
         s.modified = true;
         assert!(s.should_auto_flush());
 
         // Fresh table, --keep-rules -> never auto-flush
-        let mut s_keep = SessionState::new(false, true);
+        let mut s_keep = SessionState::new(false, false, true);
         s_keep.modified = true;
         assert!(!s_keep.should_auto_flush());
 
+        // Fresh table with --allow-existing -> never auto-flush even if modified
+        let mut s_allow_empty = SessionState::new(false, true, false);
+        assert!(!s_allow_empty.should_auto_flush());
+        s_allow_empty.modified = true;
+        assert!(!s_allow_empty.should_auto_flush());
+
         // Pre-existing table (--allow-existing) -> never auto-flush even if modified
-        let mut s_existing = SessionState::new(true, false);
+        let mut s_existing = SessionState::new(true, true, false);
         assert!(!s_existing.should_auto_flush());
         s_existing.modified = true;
         assert!(!s_existing.should_auto_flush());
