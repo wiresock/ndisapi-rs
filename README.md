@@ -93,6 +93,8 @@ firewall> del 0
 firewall> quit
 ```
 
+`tcp`, `udp` and `icmp` rules match IPv4 only unless `--ipv6` or an IPv6 address is given; add the rule a second time with `--ipv6` to cover both. If the session modified the filter table, exiting clears the whole table, not only the rules added in that session, unless `--keep-rules` or `--allow-existing` was passed.
+
 ## Demo
 
 Here is an example of how to run the `listadapters` example:

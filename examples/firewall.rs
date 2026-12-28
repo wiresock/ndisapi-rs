@@ -6,6 +6,7 @@
 //! Demonstrates dynamic management of kernel-mode static packet filters:
 //! - Adding and removing `DROP`/`PASS` rules (`add_packet_filter_front`, `add_packet_filter_back`, `remove_packet_filter`)
 //! - Matching IPv4 and IPv6 addresses/CIDR subnets, protocols (TCP, UDP, ICMP, any), and port ranges
+//!   (TCP, UDP and ICMP rules match IPv4 only, unless `--ipv6` or an IPv6 address is given)
 //! - Inspecting active rules and per-rule hit statistics (`get_packet_filter_table`, `get_packet_filter_table_reset_stats`)
 //! - Toggling the kernel packet filter cache (`enable_packet_filter_cache`, `disable_packet_filter_cache`)
 //! - Safe cleanup on normal exit, Ctrl+C, closing of the console window or a panic: assumes
@@ -61,7 +62,7 @@ struct Cli {
     #[arg(short, long)]
     interface_index: Option<usize>,
 
-    /// Keep active firewall rules in the driver after exiting (default: flush rules added in this session)
+    /// Keep active firewall rules in the driver after exiting (default: clear the whole filter table if this session modified it)
     #[arg(short, long, default_value_t = false)]
     keep_rules: bool,
 
@@ -761,9 +762,18 @@ fn print_help() {
     println!("                               (re-enabled on exit if left off by this session)");
     println!("  flush                        Remove all rules from the filter table");
     println!("  help                         Show this help message");
+    println!("  quit | exit                  Exit; if this session modified the filter table, the");
     println!(
-        "  quit | exit                  Exit (auto-flushes only rules created in this session)"
+        "                               whole table is cleared, not only this session's rules"
     );
+    println!("                               (unless --keep-rules or --allow-existing was given)");
+    println!();
+    println!("IPv4 and IPv6:");
+    println!(
+        "  tcp, udp and icmp rules match IPv4 only, unless --ipv6 or an IPv6 address is given."
+    );
+    println!("  To cover both, add the rule twice: once as is and once with --ipv6.");
+    println!("  'any' without addresses and without --ipv6 matches all traffic, IPv6 included.");
 }
 
 fn print_adapters(adapters: &[NetworkAdapterInfo]) {
