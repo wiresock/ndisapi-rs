@@ -42,3 +42,8 @@ tokio = { version = "1.36.0", features = ["full"] }
 smoltcp = "0.14.0"
 prettytable-rs = "0.10.0"
 crossterm = "0.29.0"
+
+# Same crate as in [dependencies]; adds the console API needed only by the firewall example.
+[dev-dependencies.windows]
+version = "0.101.0"
+features = ["Win32_System_Console"]

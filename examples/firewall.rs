@@ -8,10 +8,11 @@
 //! - Matching IPv4 and IPv6 addresses/CIDR subnets, protocols (TCP, UDP, ICMP, any), and port ranges
 //! - Inspecting active rules and per-rule hit statistics (`get_packet_filter_table`, `get_packet_filter_table_reset_stats`)
 //! - Toggling the kernel packet filter cache (`enable_packet_filter_cache`, `disable_packet_filter_cache`)
-//! - Safe cleanup on exit or Ctrl+C: assumes exclusive use of the driver's global static filter
-//!   table during the session, refuses to start if the table is already non-empty unless
-//!   `--allow-existing` is passed, and resets the global table on exit only when this session
-//!   modified it and neither `--keep-rules` nor `--allow-existing` was specified.
+//! - Safe cleanup on normal exit, Ctrl+C, closing of the console window or a panic: assumes
+//!   exclusive use of the driver's global static filter table during the session, refuses to
+//!   start if the table is already non-empty unless `--allow-existing` is passed, and resets the
+//!   global table on exit only when this session modified it and neither `--keep-rules` nor
+//!   `--allow-existing` was specified.
 
 use clap::Parser;
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
@@ -27,10 +28,13 @@ use ndisapi::{
 use prettytable::{row, Table};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use windows::{
-    core::Result,
+    core::{Result, BOOL},
     Win32::Networking::WinSock::{IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0},
+    Win32::System::Console::{
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+    },
 };
 
 const IPPROTO_ICMP: u8 = 1;
@@ -41,6 +45,10 @@ const IPPROTO_ICMPV6: u8 = 58;
 /// Tiered heap-allocated capacities for querying the driver's static filter table.
 const SMALL_FILTER_TABLE_CAP: usize = 256;
 const LARGE_FILTER_TABLE_CAP: usize = 1024;
+
+/// Session state shared between `main` and the console control handler, which receives no
+/// context argument and can only reach statics.
+static SESSION: OnceLock<Mutex<SessionState>> = OnceLock::new();
 
 #[derive(Parser, Debug)]
 #[command(
@@ -84,6 +92,17 @@ impl SessionState {
     fn should_auto_flush(&self) -> bool {
         !self.allow_existing && !self.started_non_empty && !self.keep_rules && self.modified
     }
+
+    /// Marks the session as shutting down. Returns `true` only for the first caller, which is
+    /// the one that must run the cleanup.
+    fn begin_shutdown(&mut self) -> bool {
+        !std::mem::replace(&mut self.shutting_down, true)
+    }
+}
+
+/// Locks the session state. A poisoned lock is still usable: cleanup has to run after a panic too.
+fn lock_session(session: &Mutex<SessionState>) -> MutexGuard<'_, SessionState> {
+    session.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -803,16 +822,15 @@ fn fetch_filters(
     }
 }
 
-fn fetch_and_print_rules(
-    driver: &Ndisapi,
+fn print_rules(
+    filters: &[StaticFilter],
     adapters: &[NetworkAdapterInfo],
     reset_stats: bool,
     stats_only: bool,
-) -> std::result::Result<(), String> {
-    let filters = fetch_filters(driver, reset_stats)?;
+) {
     if filters.is_empty() {
         println!("Filter table is empty.");
-        return Ok(());
+        return;
     }
 
     let mut table = Table::new();
@@ -888,7 +906,6 @@ fn fetch_and_print_rules(
     if reset_stats {
         println!("Filter statistics counters have been reset.");
     }
-    Ok(())
 }
 
 fn resolve_adapter_handle(
@@ -911,37 +928,98 @@ fn resolve_adapter_handle(
     }
 }
 
-/// Synchronized shutdown cleanup used by both normal exit and the Ctrl+C handler.
+/// Exit cleanup shared by normal exit, unwinding and the console control handler. The caller must
+/// hold the session lock and must have won `SessionState::begin_shutdown`.
+///
+/// The driver is updated before anything is printed, so a blocked or closed console cannot delay
+/// or skip the cleanup, and output errors are ignored for the same reason.
 /// Returns the process exit code (0 on success, 1 if flushing the filter table failed).
-fn cleanup_on_exit(state: &SessionState, driver: Option<&Ndisapi>, via_ctrlc: bool) -> i32 {
-    let prefix = if via_ctrlc { "Ctrl+C received: " } else { "" };
-
-    if !state.should_auto_flush() {
-        if state.allow_existing || state.started_non_empty {
-            println!("{prefix}preserving filter table (--allow-existing).");
-        } else if state.keep_rules {
-            println!("{prefix}preserving active rules (--keep-rules).");
-        } else {
-            println!("{prefix}no rules were modified; exiting.");
-        }
-        return 0;
-    }
-
-    let flush_result = match driver {
+fn cleanup_on_exit(state: &SessionState, driver: Option<&Ndisapi>, prefix: &str) -> i32 {
+    let flush_result = state.should_auto_flush().then(|| match driver {
         Some(drv) => drv.reset_packet_filter_table(),
         None => Ndisapi::new("NDISRD").and_then(|drv| drv.reset_packet_filter_table()),
-    };
+    });
 
+    if !prefix.is_empty() {
+        // Move off the interactive prompt line.
+        let _ = writeln!(io::stdout());
+    }
     match flush_result {
-        Ok(()) => {
-            println!("{prefix}filter table flushed. Goodbye.");
+        None => {
+            let reason = if state.allow_existing || state.started_non_empty {
+                "preserving filter table (--allow-existing)."
+            } else if state.keep_rules {
+                "preserving active rules (--keep-rules)."
+            } else {
+                "no rules were modified; exiting."
+            };
+            let _ = writeln!(io::stdout(), "{prefix}{reason}");
             0
         }
-        Err(e) => {
-            eprintln!("{prefix}ERROR: failed to flush filter table on exit: {e}");
+        Some(Ok(())) => {
+            let _ = writeln!(io::stdout(), "{prefix}filter table flushed. Goodbye.");
+            0
+        }
+        Some(Err(e)) => {
+            let _ = writeln!(
+                io::stderr(),
+                "{prefix}ERROR: failed to flush filter table on exit: {e}"
+            );
             1
         }
     }
+}
+
+/// Runs the exit cleanup on the main thread: explicitly through `finish` on normal exit, or from
+/// `Drop` if `main` returns early or unwinds.
+struct ExitCleanup<'a> {
+    session: &'a Mutex<SessionState>,
+    driver: &'a Ndisapi,
+}
+
+impl ExitCleanup<'_> {
+    /// Cleans up unless that has already been done, and returns the process exit code.
+    fn finish(&self) -> i32 {
+        let mut state = lock_session(self.session);
+        if state.begin_shutdown() {
+            cleanup_on_exit(&state, Some(self.driver), "")
+        } else {
+            0
+        }
+    }
+}
+
+impl Drop for ExitCleanup<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Handles Ctrl+C, Ctrl+Break and closing of the console window.
+///
+/// The system calls this on a thread of its own and, for a close event, terminates the process as
+/// soon as the handler returns. The cleanup therefore has to complete right here instead of being
+/// handed over to another thread.
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    let Some(session) = SESSION.get() else {
+        return false.into();
+    };
+
+    let mut state = lock_session(session);
+    if !state.begin_shutdown() {
+        // The main thread finished the cleanup before releasing the lock and is about to exit.
+        return true.into();
+    }
+
+    let prefix = match ctrl_type {
+        CTRL_C_EVENT => "Ctrl+C received: ",
+        CTRL_BREAK_EVENT => "Ctrl+Break received: ",
+        CTRL_CLOSE_EVENT => "Console window closed: ",
+        _ => "Session ending: ",
+    };
+    let exit_code = cleanup_on_exit(&state, None, prefix);
+    // Exit while still holding the session lock so no main-thread mutation can run afterward.
+    std::process::exit(exit_code);
 }
 
 fn main() -> Result<()> {
@@ -987,25 +1065,19 @@ fn main() -> Result<()> {
         }
     };
 
-    let session = Arc::new(Mutex::new(SessionState::new(
-        started_non_empty,
-        cli.allow_existing,
-        cli.keep_rules,
-    )));
-
-    let ctrlc_session = Arc::clone(&session);
-    ctrlc::set_handler(move || {
-        let mut guard = ctrlc_session.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.shutting_down {
-            return;
-        }
-        guard.shutting_down = true;
-        println!();
-        let exit_code = cleanup_on_exit(&guard, None, true);
-        // Exit while still holding the session lock so no main-thread mutation can run afterward.
-        std::process::exit(exit_code);
-    })
-    .expect("Failed to install Ctrl+C handler");
+    let session = SESSION.get_or_init(|| {
+        Mutex::new(SessionState::new(
+            started_non_empty,
+            cli.allow_existing,
+            cli.keep_rules,
+        ))
+    });
+    let cleanup = ExitCleanup {
+        session,
+        driver: &driver,
+    };
+    // SAFETY: `console_ctrl_handler` has the required signature and lives as long as the process.
+    unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) }?;
 
     println!("Interactive console firewall ready. Type 'help' for commands.");
     if cli.allow_existing {
@@ -1020,7 +1092,7 @@ fn main() -> Result<()> {
         println!("Note: --keep-rules is active; rules will remain loaded after exit.");
     } else {
         println!(
-            "Safety: assumes exclusive use of the global filter table; auto-flush resets it on 'quit' or Ctrl+C if modified."
+            "Safety: assumes exclusive use of the global filter table; auto-flush resets it on exit if modified."
         );
     }
 
@@ -1053,11 +1125,10 @@ fn main() -> Result<()> {
         match cmd {
             Command::Help => print_help(),
             Command::Adapters => print_adapters(&adapters),
-            Command::List => {
-                if let Err(msg) = fetch_and_print_rules(&driver, &adapters, false, false) {
-                    eprintln!("Failed to read filter table: {msg}");
-                }
-            }
+            Command::List => match fetch_filters(&driver, false) {
+                Ok(filters) => print_rules(&filters, &adapters, false, false),
+                Err(msg) => eprintln!("Failed to read filter table: {msg}"),
+            },
             Command::AddRule(rule) => {
                 let handle =
                     match resolve_adapter_handle(rule.adapter_index, default_handle, &adapters) {
@@ -1068,7 +1139,7 @@ fn main() -> Result<()> {
                         }
                     };
                 let filter = build_static_filter(&rule, handle);
-                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_session(session);
                 if guard.shutting_down {
                     break;
                 }
@@ -1077,9 +1148,11 @@ fn main() -> Result<()> {
                 } else {
                     driver.add_packet_filter_front(&filter)
                 };
+                guard.modified |= res.is_ok();
+                // Release the lock before printing: a blocked console must not hold up the cleanup.
+                drop(guard);
                 match res {
                     Ok(()) => {
-                        guard.modified = true;
                         let pos = if rule.append_back { "back" } else { "front" };
                         println!("Rule added at {pos} of filter table.");
                     }
@@ -1087,33 +1160,35 @@ fn main() -> Result<()> {
                 }
             }
             Command::Delete(index) => {
-                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_session(session);
                 if guard.shutting_down {
                     break;
                 }
-                match driver.remove_packet_filter(index) {
-                    Ok(()) => {
-                        guard.modified = true;
-                        println!("Removed rule #{index}.");
-                    }
+                let res = driver.remove_packet_filter(index);
+                guard.modified |= res.is_ok();
+                drop(guard);
+                match res {
+                    Ok(()) => println!("Removed rule #{index}."),
                     Err(e) => eprintln!("Failed to remove rule #{index}: {e}"),
                 }
             }
             Command::Stats { reset } => {
-                if reset {
-                    let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let res = if reset {
+                    let guard = lock_session(session);
                     if guard.shutting_down {
                         break;
                     }
-                    if let Err(msg) = fetch_and_print_rules(&driver, &adapters, true, true) {
-                        eprintln!("Failed to read filter stats: {msg}");
-                    }
-                } else if let Err(msg) = fetch_and_print_rules(&driver, &adapters, false, true) {
-                    eprintln!("Failed to read filter stats: {msg}");
+                    fetch_filters(&driver, true)
+                } else {
+                    fetch_filters(&driver, false)
+                };
+                match res {
+                    Ok(filters) => print_rules(&filters, &adapters, reset, true),
+                    Err(msg) => eprintln!("Failed to read filter stats: {msg}"),
                 }
             }
             Command::Cache(enable) => {
-                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = lock_session(session);
                 if guard.shutting_down {
                     break;
                 }
@@ -1122,6 +1197,7 @@ fn main() -> Result<()> {
                 } else {
                     driver.disable_packet_filter_cache()
                 };
+                drop(guard);
                 match res {
                     Ok(()) => println!(
                         "Packet filter cache {}.",
@@ -1131,15 +1207,15 @@ fn main() -> Result<()> {
                 }
             }
             Command::Flush => {
-                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_session(session);
                 if guard.shutting_down {
                     break;
                 }
-                match driver.reset_packet_filter_table() {
-                    Ok(()) => {
-                        guard.modified = true;
-                        println!("Filter table flushed.");
-                    }
+                let res = driver.reset_packet_filter_table();
+                guard.modified |= res.is_ok();
+                drop(guard);
+                match res {
+                    Ok(()) => println!("Filter table flushed."),
                     Err(e) => eprintln!("Failed to flush filter table: {e}"),
                 }
             }
@@ -1147,13 +1223,9 @@ fn main() -> Result<()> {
         }
     }
 
-    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.shutting_down {
-        guard.shutting_down = true;
-        let exit_code = cleanup_on_exit(&guard, Some(&driver), false);
-        if exit_code != 0 {
-            std::process::exit(exit_code);
-        }
+    let exit_code = cleanup.finish();
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 
     Ok(())
@@ -1187,6 +1259,14 @@ mod tests {
         assert!(!s_existing.should_auto_flush());
         s_existing.modified = true;
         assert!(!s_existing.should_auto_flush());
+    }
+
+    #[test]
+    fn session_shutdown_begins_only_once() {
+        let mut s = SessionState::new(false, false, false);
+        assert!(s.begin_shutdown());
+        assert!(!s.begin_shutdown());
+        assert!(s.shutting_down);
     }
 
     #[test]
