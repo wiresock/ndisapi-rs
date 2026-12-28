@@ -132,8 +132,8 @@ impl Win32EventNotification {
     /// Register for Win32 event notifications.
     fn new(win32_event: HANDLE, cb: Win32EventCallback) -> Result<Self> {
         // Defining the global callback function for the Win32 event.
-        unsafe extern "system" fn global_callback(caller_context: *mut c_void, time_out: bool) {
-            (**(caller_context as *mut Win32EventCallback))(time_out)
+        unsafe extern "system" fn global_callback(caller_context: *mut c_void, time_out: u8) {
+            (**(caller_context as *mut Win32EventCallback))(time_out != 0)
         }
 
         let callback = Box::into_raw(Box::new(cb)); // Creating a raw pointer to the callback function.
@@ -198,15 +198,3 @@ impl Drop for Win32EventNotification {
         }
     }
 }
-
-/// # Safety
-/// `Win32EventNotification` is safe to send between threads because it does not
-/// encompass any thread-specific data (like `std::rc::Rc` or `std::cell::RefCell`)
-/// and does not provide mutable access to its data across different threads
-/// (like `std::sync::Arc`).
-/// The Windows API functions that we're using (`RegisterWaitForSingleObject`,
-/// `UnregisterWaitEx`, and `CloseHandle`) are all thread-safe as per the
-/// Windows API documentation. Our struct only contains raw pointers and handles
-/// that are essentially IDs which can be freely copied and are not tied to a
-/// specific thread. As such, it's safe to implement Send for this type.
-unsafe impl Send for Win32EventNotification {}
