@@ -18,8 +18,8 @@ jobs:
     steps:
       - uses: release-drafter/release-drafter@v7
         id: release_drafter
-        env:
-          GITHUB_TOKEN: ${{ secrets.NDISAPI_PAT_TOKEN }}
+        with:
+          token: ${{ secrets.NDISAPI_PAT_TOKEN }}
 
   build:
     name: Build
