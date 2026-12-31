@@ -387,6 +387,28 @@ mod tests {
     }
 
     #[test]
+    fn failed_batch_read_clears_the_previous_counter() {
+        use crate::driver::*;
+        let api = pipe("counter");
+        let mut buffers = [IntermediateBuffer::default(); 3];
+        let mut request = EthMRequestMut::<3>::from_iter(HANDLE::default(), buffers.iter_mut());
+
+        // Rejected by the driver.
+        request.set_packet_success(2);
+        assert!(api.read_packets(&mut request).is_err());
+        assert_eq!(request.get_packet_success(), 0);
+
+        // Rejected before it reaches the driver, because draining has left empty slots in front.
+        request.set_packet_success(2);
+        assert_eq!(request.drain_success().count(), 2);
+        assert_eq!(
+            code(api.read_packets(&mut request)),
+            ERROR_INVALID_PARAMETER.to_hresult()
+        );
+        assert_eq!(request.get_packet_success(), 0);
+    }
+
+    #[test]
     fn invalid_requests_never_reach_the_driver() {
         use crate::driver::*;
         // The pipe rejects every driver request with a different error, which shows that these

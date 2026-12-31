@@ -464,6 +464,12 @@ impl<'a, const N: usize> EthMRequestMut<'a, N> {
         (complete && self.packet_success <= requested).then_some(self.packet_success as usize)
     }
 
+    /// Pretends that the driver has read `packet_success` packets.
+    #[cfg(test)]
+    pub(crate) fn set_packet_success(&mut self, packet_success: u32) {
+        self.packet_success = packet_success;
+    }
+
     /// Resets the number of successfully processed packets.
     pub(crate) fn clear_packet_success(&mut self) {
         self.packet_success = 0;

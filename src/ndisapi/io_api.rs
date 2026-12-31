@@ -100,10 +100,11 @@ impl Ndisapi {
     /// Reading from an empty queue is an error, for which drivers since 3.8.2 report `ERROR_GEN_FAILURE`
     /// where earlier versions reported `ERROR_INVALID_PARAMETER`.
     pub fn read_packets<const N: usize>(&self, packets: &mut EthMRequestMut<N>) -> Result<usize> {
+        // Clear the counter of an earlier read first, so that no failure can leave it behind.
+        packets.clear_packet_success();
         let size = packets.request_size().ok_or_else(invalid_parameter)?;
         // The reply overwrites the request, so remember how many packets were asked for.
         let requested = packets.get_packet_number();
-        packets.clear_packet_success();
 
         // SAFETY: `request_size` covers only slots that refer to live, exclusively borrowed
         // buffers. The driver changes nothing in the request but the success counter.
