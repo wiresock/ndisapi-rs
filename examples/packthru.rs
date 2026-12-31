@@ -162,7 +162,7 @@ fn main() -> Result<()> {
                 }
             }
 
-            if !to_mstcp.get_packet_number() > 0 {
+            if to_mstcp.get_packet_number() > 0 {
                 match driver.send_packets_to_mstcp::<PACKET_NUMBER>(&to_mstcp) {
                     Ok(_) => {}
                     Err(err) => println!("Error sending packet to mstcp. Error code = {err}"),

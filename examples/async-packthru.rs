@@ -466,14 +466,18 @@ async fn async_loop(adapter: &mut AsyncNdisapiAdapter, tx: mpsc::Sender<PacketIn
             .partition(|ib| ib.get_device_flags() == DirectionFlags::PACKET_FLAG_ON_SEND);
 
         // Re-inject packets back into the network stack
-        match adapter.send_packets_to_adapter::<PACKET_NUMBER>(send_packets) {
-            Ok(_) => {}
-            Err(err) => println!("Error sending packet to adapter. Error code = {err}"),
+        if !send_packets.is_empty() {
+            match adapter.send_packets_to_adapter::<PACKET_NUMBER>(send_packets) {
+                Ok(_) => {}
+                Err(err) => println!("Error sending packet to adapter. Error code = {err}"),
+            }
         }
 
-        match adapter.send_packets_to_mstcp::<PACKET_NUMBER>(receive_packets) {
-            Ok(_) => {}
-            Err(err) => println!("Error sending packet to adapter. Error code = {err}"),
+        if !receive_packets.is_empty() {
+            match adapter.send_packets_to_mstcp::<PACKET_NUMBER>(receive_packets) {
+                Ok(_) => {}
+                Err(err) => println!("Error sending packet to mstcp. Error code = {err}"),
+            }
         }
     }
 }

@@ -6,6 +6,7 @@
 //! that issues a request and waits for its terminal status, so that the buffers a caller lends
 //! to the driver are never released while the driver is still using them.
 
+use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -25,12 +26,26 @@ use super::Ndisapi;
 thread_local! {
     /// Completion event reused by all requests of a thread. A thread has at most one request
     /// outstanding, because `device_io_control` returns only after terminal completion.
-    static COMPLETION_EVENT: Result<Owned<HANDLE>> = create_event();
+    static COMPLETION_EVENT: OnceCell<Owned<HANDLE>> = const { OnceCell::new() };
 }
 
 fn create_event() -> Result<Owned<HANDLE>> {
     // SAFETY: the handle returned by `CreateEventW` is not owned by anything else.
     unsafe { CreateEventW(None, true, false, None).map(|event| Owned::new(event)) }
+}
+
+/// Returns the event stored in `cell`, creating it first if there is none.
+///
+/// A failure is not stored, so that the next request tries again.
+fn cached_event(
+    cell: &OnceCell<Owned<HANDLE>>,
+    create: impl FnOnce() -> Result<Owned<HANDLE>>,
+) -> Result<HANDLE> {
+    if let Some(event) = cell.get() {
+        return Ok(**event);
+    }
+    let event = create()?;
+    Ok(**cell.get_or_init(|| event))
 }
 
 /// Error for a request that is rejected before it reaches the driver.
@@ -96,9 +111,7 @@ unsafe fn device_io_control(
         }
     };
 
-    match COMPLETION_EVENT
-        .try_with(|event| event.as_ref().map(|event| **event).map_err(Clone::clone))
-    {
+    match COMPLETION_EVENT.try_with(|cell| cached_event(cell, create_event)) {
         Ok(event) => issue(event?),
         // The thread is exiting and its locals are gone, so use an event for this call only.
         Err(_) => {
@@ -302,6 +315,18 @@ mod tests {
     }
 
     #[test]
+    fn failed_event_creation_is_retried() {
+        let cell = OnceCell::new();
+        assert_eq!(
+            code(cached_event(&cell, || Err(ERROR_INVALID_HANDLE.into()))),
+            ERROR_INVALID_HANDLE.to_hresult()
+        );
+
+        let event = cached_event(&cell, create_event).unwrap();
+        assert_eq!(cached_event(&cell, || unreachable!()), Ok(event));
+    }
+
+    #[test]
     fn pending_request_is_waited_for() {
         const DELAY: Duration = Duration::from_millis(200);
 
@@ -374,9 +399,12 @@ mod tests {
             invalid
         );
 
-        assert_eq!(code(api.read_packets_unsorted::<2>(&[None, None])), invalid);
+        assert_eq!(
+            code(api.read_packets_unsorted::<2>(&mut [None, None])),
+            invalid
+        );
         assert_ne!(
-            code(api.read_packets_unsorted(&[Some(&mut first), None])),
+            code(api.read_packets_unsorted(&mut [Some(&mut first), None])),
             invalid
         );
         assert_eq!(

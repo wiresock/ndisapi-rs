@@ -101,7 +101,7 @@ fn main() -> Result<()> {
 
             // Read packets from the driver. If no packets are read, break the loop.
             let packets_read = driver
-                .read_packets_unsorted::<PACKET_NUMBER>(&to_read.into())
+                .read_packets_unsorted::<PACKET_NUMBER>(&mut to_read.into())
                 .unwrap_or(0usize);
 
             if packets_read == 0 {

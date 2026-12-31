@@ -21,7 +21,7 @@ Windows Packet Filter (WinpkFilter) is a high-performance, lightweight packet fi
 
 - Rust 1.89 or later for the library (Rust 1.91 or later to build examples)
 - Windows 10 or 11
-- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed. This release targets driver 3.8.4. Static filters (`*_packet_filter*`) require 3.7.1 or later, because that version extended the filter structure; use `ndisapi` 0.8 with 3.6.x drivers
+- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed. This release targets driver 3.8.4. Static filters (`*_packet_filter*`) require 3.7.1 or later, because that version extended the filter structure, and fail with `ERROR_NOT_SUPPORTED` on earlier ones; use `ndisapi` 0.8 with 3.6.x drivers
 - A build that matches the bitness of Windows: 32-bit processes on 64-bit Windows are not supported
 
 ## Installation
@@ -37,6 +37,7 @@ ndisapi = "0.9.0"
 
 - `StaticFilter` has the layout used by driver 3.7.1 and later. Code that builds it with a struct literal needs the new `process_id`, `unique_filter_id` and `reserved` fields; `StaticFilter::new` is unchanged.
 - `set_hw_packet_filter_event` takes the adapter handle as its first argument.
+- `read_packets_unsorted` takes `&mut` to the array of buffers, because the driver writes to them.
 - `initialize_fast_io` and `add_secondary_fast_io` are `unsafe` and take a raw pointer, because the driver uses the section until the `Ndisapi` instance is dropped.
 - Requests that announce more packets or filters than they contain fail with `ERROR_INVALID_PARAMETER`, and so do empty `EthMRequest` and `EthMRequestMut` batches.
 - Drivers since 3.8.2 report specific error codes where earlier ones returned `ERROR_INVALID_PARAMETER` for every failure. For example, reading from an empty queue now yields `ERROR_GEN_FAILURE`.

@@ -121,12 +121,13 @@ pub struct UnsortedSendRequest<'a, const N: usize> {
 
 /// A Rust struct that represents an unsorted read/send request.
 ///
+/// The request borrows the array exclusively, because the driver writes to the buffers.
+///
 /// Rust equivalent for _UNSORTED_READ_SEND_REQUEST.
 #[repr(C, packed)]
-#[derive(Copy, Clone)]
-pub struct UnsortedReadRequest<'a, const N: usize> {
+pub struct UnsortedReadRequest<'a, 'b, const N: usize> {
     /// packets: A pointer to an array of Option<&mut IntermediateBuffer> of size N.
-    pub packets: Option<&'a [Option<&'a mut IntermediateBuffer>; N]>,
+    pub packets: Option<&'a mut [Option<&'b mut IntermediateBuffer>; N]>,
     /// packets_num: A u32 representing the number of packets in the request.
     pub packets_num: u32,
 }

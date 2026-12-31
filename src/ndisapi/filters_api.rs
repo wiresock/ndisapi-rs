@@ -6,19 +6,49 @@
 //! (NDISAPI) that provides high-level API for the Windows packet Filter on Windows.
 //!
 
-use windows::{core::Result, Win32::Foundation::ERROR_INVALID_HANDLE};
+use windows::{
+    core::Result,
+    Win32::Foundation::{ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED},
+};
 
+use super::defs::Version;
 use super::io_control::{invalid_data, invalid_parameter};
 use super::Ndisapi;
 use crate::driver::*;
 
+/// The first driver version that uses the current layout of [`StaticFilter`].
+///
+/// Its rows are longer than those of earlier versions, which would read every row after the first
+/// from the wrong offset and ignore the process ID and the unique filter ID.
+const STATIC_FILTER_MIN_VERSION: Version = Version {
+    major: 3,
+    minor: 7,
+    revision: 1,
+};
+
+/// Fails with `ERROR_NOT_SUPPORTED` if a driver of this version uses another [`StaticFilter`] layout.
+fn check_static_filter_layout(version: &Version) -> Result<()> {
+    if *version >= STATIC_FILTER_MIN_VERSION {
+        Ok(())
+    } else {
+        Err(ERROR_NOT_SUPPORTED.into())
+    }
+}
+
 impl Ndisapi {
+    /// Checks that the running driver uses the same [`StaticFilter`] layout as this crate.
+    fn require_static_filter_layout(&self) -> Result<()> {
+        check_static_filter_layout(&self.get_version()?)
+    }
+
     /// Reads the static filter table and checks that the reply describes only rows it contains.
     fn read_packet_filter_table<const N: usize>(
         &self,
         code: u32,
         filter_table: &mut StaticFilterTable<N>,
     ) -> Result<()> {
+        self.require_static_filter_layout()?;
+
         // SAFETY: every byte pattern is a valid `StaticFilterTable`.
         let bytes_returned = unsafe { self.control_out(code, filter_table)? };
 
@@ -44,6 +74,10 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_NOT_SUPPORTED` if the driver is older than version 3.7.1.
     pub fn get_packet_filter_table<const N: usize>(
         &self,
         filter_table: &mut StaticFilterTable<N>,
@@ -66,6 +100,10 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_NOT_SUPPORTED` if the driver is older than version 3.7.1.
     pub fn get_packet_filter_table_reset_stats<const N: usize>(
         &self,
         filter_table: &mut StaticFilterTable<N>,
@@ -111,6 +149,10 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_NOT_SUPPORTED` if the driver is older than version 3.7.1.
     pub fn set_packet_filter_table<const N: usize>(
         &self,
         filter_table: &StaticFilterTable<N>,
@@ -122,6 +164,8 @@ impl Ndisapi {
         if !(0..rows).all(|row| filter_table.static_filters[row].is_adapter_valid()) {
             return Err(ERROR_INVALID_HANDLE.into());
         }
+
+        self.require_static_filter_layout()?;
 
         // SAFETY: `request_size` never exceeds the size of the table, which contains no pointers.
         unsafe { self.control_in_sized(IOCTL_NDISRD_SET_PACKET_FILTERS, filter_table, size) }
@@ -137,10 +181,16 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_NOT_SUPPORTED` if the driver is older than version 3.7.1.
     pub fn add_packet_filter_front(&self, filter: &StaticFilter) -> Result<()> {
         if !filter.is_adapter_valid() {
             return Err(ERROR_INVALID_HANDLE.into());
         }
+
+        self.require_static_filter_layout()?;
 
         // SAFETY: the request contains no pointers.
         unsafe { self.control_in(IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT, filter) }
@@ -156,10 +206,16 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_NOT_SUPPORTED` if the driver is older than version 3.7.1.
     pub fn add_packet_filter_back(&self, filter: &StaticFilter) -> Result<()> {
         if !filter.is_adapter_valid() {
             return Err(ERROR_INVALID_HANDLE.into());
         }
+
+        self.require_static_filter_layout()?;
 
         // SAFETY: the request contains no pointers.
         unsafe { self.control_in(IOCTL_NDISRD_ADD_PACKET_FILTER_BACK, filter) }
@@ -177,10 +233,16 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_NOT_SUPPORTED` if the driver is older than version 3.7.1.
     pub fn insert_packet_filter(&self, filter: &StaticFilter, position: u32) -> Result<()> {
         if !filter.is_adapter_valid() {
             return Err(ERROR_INVALID_HANDLE.into());
         }
+
+        self.require_static_filter_layout()?;
 
         let driver_data = StaticFilterWithPosition::new(*filter, position);
 
@@ -295,5 +357,29 @@ impl Ndisapi {
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn disable_packet_fragment_cache(&self) -> Result<()> {
         self.set_packet_fragment_cache_state(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_filters_require_the_extended_layout() {
+        let check = |major, minor, revision| {
+            check_static_filter_layout(&Version {
+                major,
+                minor,
+                revision,
+            })
+        };
+
+        for (minor, revision) in [(4, 8), (6, 2), (7, 0)] {
+            assert_eq!(check(3, minor, revision), Err(ERROR_NOT_SUPPORTED.into()));
+        }
+        for (minor, revision) in [(7, 1), (8, 0), (8, 4)] {
+            assert_eq!(check(3, minor, revision), Ok(()));
+        }
+        assert_eq!(check(4, 0, 0), Ok(()));
     }
 }

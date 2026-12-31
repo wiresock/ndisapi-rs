@@ -269,7 +269,7 @@ impl Ndisapi {
     ///
     /// # Arguments
     ///
-    /// * `packets`: A reference to an array of `Option<&mut IntermediateBuffer>` objects, where the
+    /// * `packets`: A mutable reference to an array of `Option<&mut IntermediateBuffer>` objects, where the
     ///   read packets will be stored. Each `Option<&mut IntermediateBuffer>` represents a slot for a packet.
     ///
     /// # Returns
@@ -283,7 +283,7 @@ impl Ndisapi {
     /// `None` are offered to the driver.
     pub fn read_packets_unsorted<const N: usize>(
         &self,
-        packets: &[Option<&mut IntermediateBuffer>; N],
+        packets: &mut [Option<&mut IntermediateBuffer>; N],
     ) -> Result<usize> {
         let packets_num = leading_packets(packets);
         if packets_num == 0 {
