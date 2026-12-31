@@ -6,7 +6,7 @@
 //! (NDISAPI) that provides high-level API for the Windows packet Filter on Windows.
 //!
 
-use windows::core::Result;
+use windows::{core::Result, Win32::Foundation::ERROR_INVALID_HANDLE};
 
 use super::io_control::{invalid_data, invalid_parameter};
 use super::Ndisapi;
@@ -117,6 +117,12 @@ impl Ndisapi {
     ) -> Result<()> {
         let size = filter_table.request_size().ok_or_else(invalid_parameter)?;
 
+        // `request_size` has checked that the table holds that many rows.
+        let rows = filter_table.table_size as usize;
+        if !(0..rows).all(|row| filter_table.static_filters[row].is_adapter_valid()) {
+            return Err(ERROR_INVALID_HANDLE.into());
+        }
+
         // SAFETY: `request_size` never exceeds the size of the table, which contains no pointers.
         unsafe { self.control_in_sized(IOCTL_NDISRD_SET_PACKET_FILTERS, filter_table, size) }
     }
@@ -132,6 +138,10 @@ impl Ndisapi {
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn add_packet_filter_front(&self, filter: &StaticFilter) -> Result<()> {
+        if !filter.is_adapter_valid() {
+            return Err(ERROR_INVALID_HANDLE.into());
+        }
+
         // SAFETY: the request contains no pointers.
         unsafe { self.control_in(IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT, filter) }
     }
@@ -147,6 +157,10 @@ impl Ndisapi {
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn add_packet_filter_back(&self, filter: &StaticFilter) -> Result<()> {
+        if !filter.is_adapter_valid() {
+            return Err(ERROR_INVALID_HANDLE.into());
+        }
+
         // SAFETY: the request contains no pointers.
         unsafe { self.control_in(IOCTL_NDISRD_ADD_PACKET_FILTER_BACK, filter) }
     }
@@ -164,6 +178,10 @@ impl Ndisapi {
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn insert_packet_filter(&self, filter: &StaticFilter, position: u32) -> Result<()> {
+        if !filter.is_adapter_valid() {
+            return Err(ERROR_INVALID_HANDLE.into());
+        }
+
         let driver_data = StaticFilterWithPosition::new(*filter, position);
 
         // SAFETY: the request contains no pointers.
@@ -183,6 +201,24 @@ impl Ndisapi {
     pub fn remove_packet_filter(&self, filter_index: u32) -> Result<()> {
         // SAFETY: the request contains no pointers.
         unsafe { self.control_in(IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX, &filter_index) }
+    }
+
+    /// Deletes the static filter with the given unique ID from the static packet filter list in the
+    /// NDIS filter driver.
+    ///
+    /// Unlike the index expected by [`Self::remove_packet_filter`], the ID does not change when other
+    /// filters are inserted or removed.
+    ///
+    /// # Arguments
+    ///
+    /// * `filter_id`: The ID assigned to the filter with [`StaticFilter::with_unique_filter_id`].
+    ///
+    /// # Returns
+    ///
+    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    pub fn delete_packet_filter_by_id(&self, filter_id: u64) -> Result<()> {
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_DELETE_FILTER_BY_ID, &filter_id) }
     }
 
     /// Sets the state of the packet filter cache in the NDIS filter driver.

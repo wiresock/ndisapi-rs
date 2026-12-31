@@ -710,6 +710,9 @@ impl TransportLayerFilter {
 /// the data link, network, and transport layers. The structure also includes counters for incoming and outgoing packets and bytes
 /// that match the filter rule.
 ///
+/// The layout is the one used by the driver since version 3.7.1. Earlier drivers use shorter rows
+/// without the process ID and the unique filter ID, and are not compatible with it.
+///
 /// * Rust equivalent for [_STATIC_FILTER](https://www.ntkernel.com/docs/windows-packet-filter-documentation/structures/_static_filter/)
 #[repr(C, packed)]
 #[derive(Default, Copy, Clone)]
@@ -738,6 +741,13 @@ pub struct StaticFilter {
     pub network_filter: NetworkLayerFilter,
     /// Filter criteria for the transport layer (e.g., TCP, UDP, ICMP)
     pub transport_filter: TransportLayerFilter,
+    /// ID of the process the filter belongs to, if `PROCESS_ID_VALID` is set. The driver removes the
+    /// filter when the process exits
+    pub process_id: u64,
+    /// Application-defined ID of the filter, if `FILTER_ID_VALID` is set
+    pub unique_filter_id: u64,
+    /// Reserved for future use
+    pub reserved: [u64; 4],
 }
 
 /// Creates a new `StaticFilter` instance.
@@ -778,7 +788,36 @@ impl StaticFilter {
             data_link_filter,
             network_filter,
             transport_filter,
+            process_id: 0,       // set by with_process_id
+            unique_filter_id: 0, // set by with_unique_filter_id
+            reserved: [0; 4],    // reserved is usually set to 0
         }
+    }
+
+    /// Ties the filter to a process: the driver removes the filter when the process exits.
+    ///
+    /// Sets `process_id` and the `PROCESS_ID_VALID` flag.
+    #[must_use]
+    pub fn with_process_id(mut self, process_id: u32) -> Self {
+        self.process_id = process_id.into();
+        self.valid_fields = { self.valid_fields }.union(FilterLayerFlags::PROCESS_ID_VALID);
+        self
+    }
+
+    /// Assigns an ID by which the filter can be deleted regardless of its current position in the
+    /// filter list. The application is responsible for keeping the IDs unique.
+    ///
+    /// Sets `unique_filter_id` and the `FILTER_ID_VALID` flag.
+    #[must_use]
+    pub fn with_unique_filter_id(mut self, unique_filter_id: u64) -> Self {
+        self.unique_filter_id = unique_filter_id;
+        self.valid_fields = { self.valid_fields }.union(FilterLayerFlags::FILTER_ID_VALID);
+        self
+    }
+
+    /// Checks that the adapter handle is not the output-only [`STATIC_FILTER_ADAPTER_UNMAPPED`] marker.
+    pub(crate) fn is_adapter_valid(&self) -> bool {
+        self.adapter_handle != STATIC_FILTER_ADAPTER_UNMAPPED
     }
 }
 
@@ -868,5 +907,77 @@ impl StaticFilterWithPosition {
             position,
             static_filter,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_matches_driver_header() {
+        assert_eq!(size_of::<Eth8023Filter>(), 20);
+        assert_eq!(size_of::<IpV4Filter>(), 32);
+        assert_eq!(size_of::<IpV6Filter>(), 80);
+        assert_eq!(size_of::<TcpUdpFilter>(), 16);
+        assert_eq!(size_of::<IcmpFilter>(), 8);
+        assert_eq!(size_of::<DataLinkLayerFilter>(), 24);
+        assert_eq!(size_of::<NetworkLayerFilter>(), 84);
+        assert_eq!(size_of::<TransportLayerFilter>(), 20);
+
+        assert_eq!(size_of::<StaticFilter>(), 232);
+        assert_eq!(offset_of!(StaticFilter, data_link_filter), 56);
+        assert_eq!(offset_of!(StaticFilter, transport_filter), 164);
+        assert_eq!(offset_of!(StaticFilter, process_id), 184);
+        assert_eq!(offset_of!(StaticFilter, unique_filter_id), 192);
+        assert_eq!(offset_of!(StaticFilter, reserved), 200);
+
+        assert_eq!(size_of::<StaticFilterTable<1>>(), 240);
+        assert_eq!(offset_of!(StaticFilterTable<1>, static_filters), 8);
+        assert_eq!(size_of::<StaticFilterWithPosition>(), 236);
+        assert_eq!(offset_of!(StaticFilterWithPosition, static_filter), 4);
+    }
+
+    #[test]
+    fn builders_set_the_matching_valid_flags() {
+        let filter = StaticFilter::default();
+        assert_eq!({ filter.valid_fields }, FilterLayerFlags::empty());
+
+        let filter = filter.with_process_id(7);
+        assert_eq!({ filter.process_id }, 7);
+        assert_eq!({ filter.valid_fields }, FilterLayerFlags::PROCESS_ID_VALID);
+
+        let filter = filter.with_unique_filter_id(u64::MAX);
+        assert_eq!({ filter.unique_filter_id }, u64::MAX);
+        assert_eq!({ filter.valid_fields }.bits(), 8 | 16);
+    }
+
+    #[test]
+    fn table_extent_covers_only_used_rows() {
+        let mut table = StaticFilterTable::<3>::new();
+        assert_eq!(table.request_size(), Some(8 + 3 * 232));
+        table.table_size = 1;
+        assert_eq!(table.request_size(), Some(8 + 232));
+        table.table_size = 0;
+        assert_eq!(table.request_size(), None);
+        table.table_size = 4;
+        assert_eq!(table.request_size(), None);
+    }
+
+    #[test]
+    fn table_reply_must_contain_the_announced_rows() {
+        let mut table = StaticFilterTable::<3>::new();
+        table.table_size = 0;
+        assert!(table.is_reply_valid(8));
+        assert!(!table.is_reply_valid(7));
+
+        table.table_size = 2;
+        assert!(table.is_reply_valid(8 + 2 * 232));
+        assert!(!table.is_reply_valid(8 + 2 * 232 - 1));
+        // The shorter rows of drivers older than 3.7.1.
+        assert!(!table.is_reply_valid(8 + 2 * 184));
+
+        table.table_size = 4;
+        assert!(!table.is_reply_valid(8 + 4 * 232));
     }
 }

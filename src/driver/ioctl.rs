@@ -333,3 +333,22 @@ pub const IOCTL_NDISRD_SET_FRAGMENT_CACHE_STATE: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_ANY_ACCESS,
 );
+
+/// IOCTL_NDISRD_DELETE_FILTER_BY_ID: A constant u32 value representing the IOCTL code to delete a static packet filter by its unique filter ID.
+pub const IOCTL_NDISRD_DELETE_FILTER_BY_ID: u32 = ctl_code(
+    FILE_DEVICE_NDISRD,
+    NDISRD_IOCTL_INDEX + 37,
+    METHOD_BUFFERED,
+    FILE_ANY_ACCESS,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_codes_match_driver_header() {
+        assert_eq!(IOCTL_NDISRD_GET_VERSION, 0x830020C0);
+        assert_eq!(IOCTL_NDISRD_DELETE_FILTER_BY_ID, 0x83002154);
+    }
+}

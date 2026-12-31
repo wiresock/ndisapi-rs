@@ -254,6 +254,9 @@ impl Ndisapi {
     ///
     /// * `Result<()>` - A Result indicating whether setting the event was successful or not.
     ///   On success, returns `Ok(())`. On failure, returns an error.
+    ///
+    /// A non-null handle must grant `EVENT_MODIFY_STATE` access. If it does not, the call fails and the
+    /// previously registered event stays in effect.
     pub fn set_adapter_list_change_event(&self, event_handle: HANDLE) -> Result<()> {
         // SAFETY: the request carries a plain handle value.
         unsafe { self.control_in(IOCTL_NDISRD_SET_ADAPTER_EVENT, &event_handle) }
@@ -320,6 +323,9 @@ impl Ndisapi {
     ///
     /// * `Result<()>` - A Result indicating whether setting the hardware packet filter event was successful or not.
     ///   On success, returns `Ok(())`. On failure, returns an error.
+    ///
+    /// A non-null handle must grant `EVENT_MODIFY_STATE` access. If it does not, the call fails and the
+    /// previously registered event stays in effect.
     pub fn set_hw_packet_filter_event(
         &self,
         adapter_handle: HANDLE,
@@ -345,6 +351,9 @@ impl Ndisapi {
     ///
     /// * `Result<()>` - A Result indicating whether setting the WAN event was successful or not. On success,
     ///   returns `Ok(())`. On failure, returns an error.
+    ///
+    /// A non-null handle must grant `EVENT_MODIFY_STATE` access. If it does not, the call fails and the
+    /// previously registered event stays in effect.
     pub fn set_wan_event(&self, event_handle: HANDLE) -> Result<()> {
         // SAFETY: the request carries a plain handle value.
         unsafe { self.control_in(IOCTL_NDISRD_SET_WAN_EVENT, &event_handle) }

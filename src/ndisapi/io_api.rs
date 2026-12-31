@@ -68,6 +68,9 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// Reading from an empty queue is an error, for which drivers since 3.8.2 report `ERROR_GEN_FAILURE`
+    /// where earlier versions reported `ERROR_INVALID_PARAMETER`.
     pub fn read_packet(&self, packet: &mut EthRequestMut) -> Result<()> {
         if packet.packet.buffer.is_none() {
             return Err(invalid_parameter());
@@ -91,6 +94,9 @@ impl Ndisapi {
     ///
     /// * `Result<usize>`: If successful, returns `Ok(packet_count)` where `packet_count` is the number of packets read
     ///   into `EthMRequestMut<N>`. Otherwise, returns an error.
+    ///
+    /// Reading from an empty queue is an error, for which drivers since 3.8.2 report `ERROR_GEN_FAILURE`
+    /// where earlier versions reported `ERROR_INVALID_PARAMETER`.
     pub fn read_packets<const N: usize>(&self, packets: &mut EthMRequestMut<N>) -> Result<usize> {
         let size = packets.request_size().ok_or_else(invalid_parameter)?;
         packets.clear_packet_success();
@@ -192,6 +198,9 @@ impl Ndisapi {
     /// # Returns
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    ///
+    /// A non-null handle must grant `EVENT_MODIFY_STATE` access. If it does not, the call fails and the
+    /// previously registered event stays in effect.
     pub fn set_packet_event(&self, adapter_handle: HANDLE, event_handle: HANDLE) -> Result<()> {
         let adapter_event = AdapterEvent {
             adapter_handle,

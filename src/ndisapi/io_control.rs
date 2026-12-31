@@ -242,7 +242,7 @@ mod tests {
     use windows::{
         core::{HRESULT, PCWSTR},
         Win32::{
-            Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE},
+            Foundation::{ERROR_INVALID_HANDLE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE},
             Storage::FileSystem::{
                 CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_NONE,
                 OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -376,6 +376,21 @@ mod tests {
             table.table_size = size;
             assert_eq!(code(api.set_packet_filter_table(&table)), invalid);
         }
+
+        // The marker is checked only in the rows that would be sent.
+        let unmapped = StaticFilter {
+            adapter_handle: STATIC_FILTER_ADAPTER_UNMAPPED,
+            ..Default::default()
+        };
+        let invalid_handle = ERROR_INVALID_HANDLE.to_hresult();
+        assert_eq!(code(api.add_packet_filter_front(&unmapped)), invalid_handle);
+        assert_eq!(code(api.add_packet_filter_back(&unmapped)), invalid_handle);
+        assert_eq!(code(api.insert_packet_filter(&unmapped, 0)), invalid_handle);
+        table.static_filters[1] = unmapped;
+        table.table_size = 2;
+        assert_eq!(code(api.set_packet_filter_table(&table)), invalid_handle);
+        table.table_size = 1;
+        assert_ne!(code(api.set_packet_filter_table(&table)), invalid_handle);
 
         let null = std::ptr::null_mut::<FastIoSection<2>>();
         assert_eq!(code(unsafe { api.initialize_fast_io(null) }), invalid);

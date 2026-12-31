@@ -1,6 +1,6 @@
 //! Interactive console firewall example built on the WinpkFilter kernel static filter API.
 //!
-//! Requires WinpkFilter 3.6.1 or later for dynamic static-filter operations
+//! Requires WinpkFilter 3.7.1 or later for dynamic static-filter operations
 //! (`add_packet_filter_front`, `add_packet_filter_back`, `remove_packet_filter`).
 //!
 //! Demonstrates dynamic management of kernel-mode static packet filters:
@@ -55,7 +55,7 @@ static SESSION: OnceLock<Mutex<SessionState>> = OnceLock::new();
 #[derive(Parser, Debug)]
 #[command(
     name = "firewall",
-    about = "Interactive console firewall using the WinpkFilter static filter API (requires WinpkFilter 3.6.1+; assumes exclusive use of the global filter table)"
+    about = "Interactive console firewall using the WinpkFilter static filter API (requires WinpkFilter 3.7.1+; assumes exclusive use of the global filter table)"
 )]
 struct Cli {
     /// Default 1-based network interface index (omit to apply rules to all adapters)
