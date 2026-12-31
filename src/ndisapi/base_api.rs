@@ -10,7 +10,7 @@ use std::mem::{size_of, MaybeUninit};
 
 use windows::{core::Result, Win32::Foundation::HANDLE};
 
-use super::io_control::{invalid_data, invalid_parameter};
+use super::io_control::{expect_bytes, invalid_data, invalid_parameter};
 use super::Ndisapi;
 use crate::driver::*;
 use crate::ndisapi::defs::*;
@@ -147,7 +147,9 @@ impl Ndisapi {
         let mut version = u32::MAX;
 
         // SAFETY: every byte pattern is a valid `u32`.
-        unsafe { self.control_inout(IOCTL_NDISRD_GET_VERSION, &mut version)? };
+        let bytes_returned = unsafe { self.control_inout(IOCTL_NDISRD_GET_VERSION, &mut version)? };
+        // Without this check, the initial value would pass for a very recent driver.
+        expect_bytes(bytes_returned, size_of::<u32>())?;
 
         Ok(Version {
             major: (version & (0xF000)) >> 12,
@@ -176,23 +178,21 @@ impl Ndisapi {
     ///
     /// # Safety
     ///
-    /// The driver writes `size_of::<PacketOidData<T>>()` bytes back into `*oid_request` through
-    /// the I/O control request, overwriting the `data: T` field with arbitrary bytes. The caller must
+    /// The driver overwrites the first `length` bytes of the `data: T` field with arbitrary bytes. The caller must
     /// guarantee that `T` is a "plain old data" type for which **every** byte pattern is a valid
     /// value — for example integers or `#[repr(C)]` structs/arrays composed solely of such
     /// types. Using a `T` that has validity invariants (`bool`, `char`, enums, references,
     /// `NonZero*`, …) or that owns resources / implements `Drop` (`String`, `Vec`, `Box`, …) is
     /// undefined behavior.
     pub unsafe fn ndis_get_request<T>(&self, oid_request: &mut PacketOidData<T>) -> Result<()> {
-        if !oid_request.is_length_valid() {
-            return Err(invalid_parameter());
-        }
+        let size = oid_request.request_size().ok_or_else(invalid_parameter)?;
+        let requested = oid_request.length;
 
         // SAFETY: the caller guarantees that every byte pattern is a valid `T`.
-        unsafe { self.control_inout(IOCTL_NDISRD_NDIS_GET_REQUEST, oid_request)? };
+        unsafe { self.control_inout_sized(IOCTL_NDISRD_NDIS_GET_REQUEST, oid_request, size)? };
 
-        // Do not let a caller trust more data than the request had room for.
-        if oid_request.length as usize > size_of::<T>() {
+        // The reply can be shorter than requested, but not longer.
+        if oid_request.length > requested {
             return Err(invalid_data());
         }
         Ok(())
@@ -218,25 +218,27 @@ impl Ndisapi {
     ///
     /// # Safety
     ///
-    /// The entire `PacketOidData<T>` (including the `data: T` field) is copied to the driver as
-    /// raw bytes. The caller must ensure `T` is a "plain old data" type so that no uninitialized
+    /// The first `length` bytes of the `data: T` field are copied to the driver as raw bytes. The caller must ensure `T` is a "plain old data" type so that no uninitialized
     /// padding or values with validity invariants are exposed. Passing a type that owns
     /// resources or implements `Drop` (`String`, `Vec`, `Box`, …) is undefined behavior.
     pub unsafe fn ndis_set_request<T>(&self, oid_request: &PacketOidData<T>) -> Result<()> {
-        if !oid_request.is_length_valid() {
-            return Err(invalid_parameter());
-        }
+        let size = oid_request.request_size().ok_or_else(invalid_parameter)?;
 
         // The driver uses the request as the output buffer too, so hand it a private copy instead
         // of letting it write through a shared reference. `MaybeUninit` keeps `T` from being
         // dropped or interpreted once the driver has written to it.
         let mut request = MaybeUninit::<PacketOidData<T>>::uninit();
 
-        // SAFETY: both pointers are valid for one `PacketOidData<T>`, and `MaybeUninit` accepts
-        // whatever the driver writes back.
-        unsafe {
+        // SAFETY: both pointers are valid for one `PacketOidData<T>`, `MaybeUninit` accepts whatever
+        // the driver writes back, and `length` is initialized by the copy.
+        let length = unsafe {
             std::ptr::copy_nonoverlapping(oid_request, request.as_mut_ptr(), 1);
-            self.control_inout(IOCTL_NDISRD_NDIS_SET_REQUEST, &mut request)?;
+            self.control_inout_sized(IOCTL_NDISRD_NDIS_SET_REQUEST, &mut request, size)?;
+            (&raw const (*request.as_ptr()).length).read_unaligned()
+        };
+
+        if length > oid_request.length {
+            return Err(invalid_data());
         }
         Ok(())
     }

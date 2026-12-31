@@ -18,9 +18,11 @@ use crate::{
 use futures::{Stream, StreamExt};
 use std::sync::Arc;
 use windows::{
-    core::Result,
+    core::{Error, Result},
     Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WIN32_ERROR},
+        Foundation::{
+            CloseHandle, ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, HANDLE, WIN32_ERROR,
+        },
         System::Threading::CreateEventW,
     },
 };
@@ -30,11 +32,21 @@ use self::win32_event_stream::Win32EventStream;
 // Submodules
 mod win32_event_stream;
 
+/// Tells whether a failed read may only mean that the adapter queue is empty.
+///
+/// Drivers since 3.8.2 report `ERROR_GEN_FAILURE` in that case, and earlier ones reported
+/// `ERROR_INVALID_PARAMETER`. Both codes have other causes too, so the queue size has to confirm it.
+fn may_mean_empty_queue(error: &Error) -> bool {
+    [ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER]
+        .iter()
+        .any(|empty| error.code() == empty.to_hresult())
+}
+
 /// Calls `read` until it succeeds, waiting for `events` while the adapter queue is empty.
 ///
 /// An event only says that packets were queued at some point. An earlier read may already have taken
 /// them, and a read from an empty queue fails, so such a failure is a reason to wait again and not an
-/// error. `queue_size` tells it apart from a failure that waiting would not cure.
+/// error. The error code and `queue_size` tell it apart from a failure that waiting would not cure.
 async fn read_when_available<T>(
     events: &mut (impl Stream<Item = Result<()>> + Unpin),
     mut read: impl FnMut() -> Result<T>,
@@ -45,7 +57,8 @@ async fn read_when_available<T>(
     loop {
         let error = match read() {
             Ok(value) => return Ok(value),
-            Err(error) => error,
+            Err(error) if may_mean_empty_queue(&error) => error,
+            Err(error) => return Err(error),
         };
 
         match queue_size() {
@@ -419,7 +432,9 @@ mod tests {
     use super::*;
     use futures::{executor::block_on, stream};
     use std::cell::Cell;
-    use windows::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE};
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE,
+    };
 
     /// Runs `read_when_available` against scripted read results and queue sizes, and returns the
     /// outcome with the number of events left unconsumed out of `events`.
@@ -474,5 +489,30 @@ mod tests {
         let (result, left) = run(vec![empty()], vec![Err(ERROR_INVALID_HANDLE.into())], 1);
         assert_eq!(result, empty());
         assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn unrelated_errors_are_reported_at_once() {
+        for code in [
+            ERROR_ACCESS_DENIED,
+            ERROR_INVALID_DATA,
+            ERROR_INVALID_HANDLE,
+        ] {
+            // Neither the queue size nor an event is asked for.
+            let (result, left) = run(vec![Err(code.into())], vec![], 1);
+            assert_eq!(result, Err(code.into()));
+            assert_eq!(left, 1);
+        }
+    }
+
+    #[test]
+    fn older_drivers_report_an_empty_queue_as_an_invalid_parameter() {
+        let (result, left) = run(
+            vec![Err(ERROR_INVALID_PARAMETER.into()), Ok(1)],
+            vec![Ok(0)],
+            1,
+        );
+        assert_eq!(result, Ok(1));
+        assert_eq!(left, 0);
     }
 }

@@ -452,6 +452,18 @@ impl<'a, const N: usize> EthMRequestMut<'a, N> {
         Some(offset_of!(Self, packets) + size_of_val(packets))
     }
 
+    /// Returns the number of packets read, or `None` if the reply is not consistent with a request of
+    /// `size` bytes for `requested` packets.
+    pub(crate) fn checked_success(
+        &self,
+        bytes_returned: usize,
+        size: usize,
+        requested: u32,
+    ) -> Option<usize> {
+        let complete = (offset_of!(Self, packets)..=size).contains(&bytes_returned);
+        (complete && self.packet_success <= requested).then_some(self.packet_success as usize)
+    }
+
     /// Resets the number of successfully processed packets.
     pub(crate) fn clear_packet_success(&mut self) {
         self.packet_success = 0;
@@ -980,10 +992,11 @@ impl<T> PacketOidData<T> {
         }
     }
 
-    /// Checks that `length` describes a non-empty part of `data`.
-    pub(crate) fn is_length_valid(&self) -> bool {
+    /// Returns the size in bytes of the header and the first `length` bytes of `data`, or `None` if
+    /// `length` is zero or exceeds the size of `data`.
+    pub(crate) fn request_size(&self) -> Option<usize> {
         let length = self.length as usize;
-        length != 0 && length <= size_of::<T>()
+        (length != 0 && length <= size_of::<T>()).then(|| offset_of!(Self, data) + length)
     }
 }
 
@@ -1124,6 +1137,39 @@ mod tests {
         assert_eq!(request.request_size(), Some(header + 3 * slot));
 
         request.reset();
+        assert_eq!(request.request_size(), None);
+    }
+
+    #[test]
+    fn batch_reply_must_match_the_request() {
+        let mut buffers = [IntermediateBuffer::default(); 2];
+        let mut request = EthMRequestMut::<4>::from_iter(HANDLE::default(), buffers.iter_mut());
+        let size = request.request_size().unwrap();
+        let header = size_of::<EthMRequestMut<0>>();
+
+        request.packet_success = 2;
+        assert_eq!(request.checked_success(size, size, 2), Some(2));
+        assert_eq!(request.checked_success(header, size, 2), Some(2));
+        assert_eq!(request.checked_success(0, size, 2), None);
+        assert_eq!(request.checked_success(header - 1, size, 2), None);
+        assert_eq!(request.checked_success(size + 1, size, 2), None);
+
+        // The counter is compared with the request, not with what the reply says about it.
+        request.packet_number = 3;
+        request.packet_success = 3;
+        assert_eq!(request.checked_success(size, size, 2), None);
+    }
+
+    #[test]
+    fn oid_request_covers_only_the_declared_length() {
+        let mut request = PacketOidData::new(HANDLE::default(), 0, [0u8; 32]);
+        let header = offset_of!(PacketOidData<[u8; 32]>, data);
+        assert_eq!(request.request_size(), Some(header + 32));
+        request.length = 6;
+        assert_eq!(request.request_size(), Some(header + 6));
+        request.length = 0;
+        assert_eq!(request.request_size(), None);
+        request.length = 33;
         assert_eq!(request.request_size(), None);
     }
 

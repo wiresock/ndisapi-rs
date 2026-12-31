@@ -58,6 +58,15 @@ pub(super) fn invalid_data() -> Error {
     ERROR_INVALID_DATA.into()
 }
 
+/// Fails with `ERROR_INVALID_DATA` unless the reply has exactly the `expected` size.
+pub(super) fn expect_bytes(bytes_returned: usize, expected: usize) -> Result<()> {
+    if bytes_returned == expected {
+        Ok(())
+    } else {
+        Err(invalid_data())
+    }
+}
+
 /// Issues a device I/O control request and waits for its terminal status.
 ///
 /// Returns the number of bytes written to the output buffer.
@@ -312,6 +321,14 @@ mod tests {
 
     fn code<T: std::fmt::Debug>(result: Result<T>) -> HRESULT {
         result.unwrap_err().code()
+    }
+
+    #[test]
+    fn replies_of_another_size_are_rejected() {
+        assert_eq!(expect_bytes(4, 4), Ok(()));
+        for size in [0, 3, 5] {
+            assert_eq!(code(expect_bytes(size, 4)), ERROR_INVALID_DATA.to_hresult());
+        }
     }
 
     #[test]

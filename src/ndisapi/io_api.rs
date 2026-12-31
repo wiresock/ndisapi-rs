@@ -9,9 +9,11 @@
 //! NDIS filter when packets are available for read on a network adapter.
 //!
 
+use std::mem::size_of;
+
 use windows::{core::Result, Win32::Foundation::HANDLE};
 
-use super::io_control::{invalid_data, invalid_parameter};
+use super::io_control::{expect_bytes, invalid_data, invalid_parameter};
 use super::Ndisapi;
 use crate::driver::*;
 
@@ -78,8 +80,8 @@ impl Ndisapi {
 
         // SAFETY: the request refers to a live, exclusively borrowed buffer. The driver returns the
         // request itself unchanged.
-        unsafe { self.control_inout(IOCTL_NDISRD_READ_PACKET, packet)? };
-        Ok(())
+        let bytes_returned = unsafe { self.control_inout(IOCTL_NDISRD_READ_PACKET, packet)? };
+        expect_bytes(bytes_returned, size_of::<EthRequestMut>())
     }
 
     /// This function retrieves a block of network packets from the NDIS filter driver associated with
@@ -99,18 +101,24 @@ impl Ndisapi {
     /// where earlier versions reported `ERROR_INVALID_PARAMETER`.
     pub fn read_packets<const N: usize>(&self, packets: &mut EthMRequestMut<N>) -> Result<usize> {
         let size = packets.request_size().ok_or_else(invalid_parameter)?;
+        // The reply overwrites the request, so remember how many packets were asked for.
+        let requested = packets.get_packet_number();
         packets.clear_packet_success();
 
         // SAFETY: `request_size` covers only slots that refer to live, exclusively borrowed
         // buffers. The driver changes nothing in the request but the success counter.
-        unsafe { self.control_inout_sized(IOCTL_NDISRD_READ_PACKETS, packets, size)? };
+        let result = unsafe { self.control_inout_sized(IOCTL_NDISRD_READ_PACKETS, packets, size) }
+            .and_then(|bytes_returned| {
+                packets
+                    .checked_success(bytes_returned, size, requested)
+                    .ok_or_else(invalid_data)
+            });
 
-        // A counter larger than the request is not trustworthy, so do not leave it behind.
-        if packets.get_packet_success() > packets.get_packet_number() {
+        // Do not leave a counter behind that is not trustworthy.
+        if result.is_err() {
             packets.clear_packet_success();
-            return Err(invalid_data());
         }
-        Ok(packets.get_packet_success() as usize)
+        result
     }
 
     /// This function sends a single network packet to the NDIS filter driver associated with
