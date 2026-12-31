@@ -238,24 +238,42 @@ impl Ndisapi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::{
+        mem::ManuallyDrop,
+        net::UdpSocket,
+        os::windows::io::AsRawSocket,
+        time::{Duration, Instant},
+    };
     use windows::{
         core::{HRESULT, PCWSTR},
         Win32::{
-            Foundation::{ERROR_INVALID_HANDLE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE},
-            Storage::FileSystem::{
-                CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_NONE,
-                OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-            },
+            Foundation::{ERROR_INVALID_HANDLE, HANDLE},
+            Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX},
             System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE},
         },
     };
 
-    /// Completes only when a client connects to the pipe, so it stays pending until then.
-    const FSCTL_PIPE_LISTEN: u32 = 0x0011_0008;
+    /// Asks the socket driver to report readiness, which stays pending until a socket is ready.
+    ///
+    /// Named pipes are no substitute here: `DeviceIoControl` sends their control codes as device
+    /// requests, while Windows accepts them only as file system requests.
+    const IOCTL_AFD_POLL: u32 = 0x0001_2024;
+    const AFD_POLL_RECEIVE: u32 = 1;
+
+    /// `AFD_POLL_INFO` for a single socket.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AfdPollInfo {
+        timeout: i64,
+        number_of_handles: u32,
+        exclusive: u32,
+        handle: HANDLE,
+        events: u32,
+        status: i32,
+    }
 
     /// Creates an overlapped pipe, which stands in for the driver handle.
-    fn pipe(name: &str) -> (Ndisapi, Vec<u16>) {
+    fn pipe(name: &str) -> Ndisapi {
         let name: Vec<u16> = format!(r"\\.\pipe\ndisapi-rs-{}-{name}", std::process::id())
             .encode_utf16()
             .chain([0])
@@ -273,13 +291,10 @@ mod tests {
             )
         };
         assert!(!handle.is_invalid());
-        (
-            Ndisapi {
-                driver_handle: handle,
-                registry_key: vec![0],
-            },
-            name,
-        )
+        Ndisapi {
+            driver_handle: handle,
+            registry_key: vec![0],
+        }
     }
 
     fn code<T: std::fmt::Debug>(result: Result<T>) -> HRESULT {
@@ -289,37 +304,44 @@ mod tests {
     #[test]
     fn pending_request_is_waited_for() {
         const DELAY: Duration = Duration::from_millis(200);
-        let (api, name) = pipe("pending");
 
-        let client = std::thread::spawn(move || {
-            std::thread::sleep(DELAY);
-            let client = unsafe {
-                CreateFileW(
-                    PCWSTR(name.as_ptr()),
-                    FILE_GENERIC_READ.0,
-                    FILE_SHARE_NONE,
-                    None,
-                    OPEN_EXISTING,
-                    Default::default(),
-                    None,
-                )
-            }
-            .unwrap();
-            unsafe { Owned::new(client) }.0 as usize
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let handle = HANDLE(socket.as_raw_socket() as *mut c_void);
+        // The socket owns the handle, so `Ndisapi` must not close it.
+        let api = ManuallyDrop::new(Ndisapi {
+            driver_handle: handle,
+            registry_key: vec![0],
         });
+        let request = AfdPollInfo {
+            // Relative time in units of 100 ns. It only keeps a broken test from hanging.
+            timeout: -10 * 10_000_000,
+            number_of_handles: 1,
+            exclusive: 0,
+            handle,
+            events: AFD_POLL_RECEIVE,
+            status: 0,
+        };
 
         let start = Instant::now();
-        let result = api.control(FSCTL_PIPE_LISTEN);
-        assert!(start.elapsed() >= DELAY / 2, "returned while pending");
-        assert_eq!(result, Ok(()));
-        client.join().unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(DELAY);
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender.send_to(&[1], address).unwrap();
+        });
 
-        // The second request completes at once, and its status must not be mistaken for success.
-        let again = code(api.control(FSCTL_PIPE_LISTEN));
-        assert!(
-            again == ERROR_PIPE_CONNECTED.to_hresult() || again == ERROR_NO_DATA.to_hresult(),
-            "{again:?}"
-        );
+        // The first request stays pending until the datagram arrives, the second one completes at
+        // once because the datagram is still there.
+        for _ in 0..2 {
+            let mut reply = request;
+            let result = unsafe { api.control_inout(IOCTL_AFD_POLL, &mut reply) };
+            let elapsed = start.elapsed();
+            assert_eq!(result, Ok(size_of::<AfdPollInfo>()), "after {elapsed:?}");
+            assert!(elapsed >= DELAY, "returned while pending: {elapsed:?}");
+            assert_eq!(reply.number_of_handles, 1);
+            assert_eq!(reply.events, AFD_POLL_RECEIVE);
+        }
+        sender.join().unwrap();
     }
 
     #[test]
@@ -327,7 +349,7 @@ mod tests {
         use crate::driver::*;
         // The pipe rejects every driver request with a different error, which shows that these
         // calls fail before anything is issued.
-        let (api, _name) = pipe("invalid");
+        let api = pipe("invalid");
         let invalid = ERROR_INVALID_PARAMETER.to_hresult();
         let adapter = HANDLE::default();
         assert_ne!(code(api.get_version()), invalid);
