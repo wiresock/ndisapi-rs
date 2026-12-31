@@ -437,20 +437,13 @@ async fn async_loop(adapter: &mut AsyncNdisapiAdapter, tx: mpsc::Sender<PacketIn
     let mut packets: Vec<IntermediateBuffer> = vec![Default::default(); PACKET_NUMBER];
 
     loop {
-        // Read packets from the adapter.
-        let packets_read = match adapter.read_packets::<PACKET_NUMBER>(&mut packets).await {
-            Ok(packets_read) => {
-                if packets_read == 0 {
-                    println!("No packets read. Continue reading.");
-                    continue;
-                } else {
-                    packets_read
-                }
-            }
-            Err(_) => {
-                continue;
-            }
-        };
+        // Read packets from the adapter. An empty queue is waited for, so an error does not go away by
+        // itself and retrying at once would only spin.
+        let packets_read = adapter.read_packets::<PACKET_NUMBER>(&mut packets).await?;
+        if packets_read == 0 {
+            println!("No packets read. Continue reading.");
+            continue;
+        }
 
         for packet in packets[0..packets_read].iter() {
             // Get packet information as a string.

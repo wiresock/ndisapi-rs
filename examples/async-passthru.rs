@@ -17,11 +17,9 @@ async fn async_loop(adapter: &mut AsyncNdisapiAdapter) -> Result<()> {
     let mut packet = IntermediateBuffer::default();
 
     loop {
-        // Read a packet from the adapter.
-        let result = adapter.read_packet(&mut packet).await;
-        if result.is_err() {
-            continue;
-        }
+        // Read a packet from the adapter. An empty queue is waited for, so an error does not go away by
+        // itself and retrying at once would only spin.
+        adapter.read_packet(&mut packet).await?;
 
         // Print packet information.
         if packet.get_device_flags() == DirectionFlags::PACKET_FLAG_ON_SEND {
