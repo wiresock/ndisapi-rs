@@ -8,7 +8,7 @@ use windows::Win32::{
     Networking::WinSock::{AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0},
 };
 
-use super::util::{set_is_router, set_is_unreachable};
+use super::util::{set_is_router, set_is_unreachable, set_physical_address};
 
 impl IphlpNetworkAdapterInfo {
     /// Adds an IPv4 NDP entry for the network interface.
@@ -42,8 +42,7 @@ impl IphlpNetworkAdapterInfo {
         net_row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(address.octets());
         net_row.InterfaceIndex = self.if_index;
         net_row.InterfaceLuid = self.luid.into();
-        net_row.PhysicalAddress.copy_from_slice(&hw_address);
-        net_row.PhysicalAddressLength = 6;
+        set_physical_address(&mut net_row, hw_address);
         net_row.State = NlnsPermanent;
         unsafe {
             set_is_router(&mut net_row, true);
@@ -94,8 +93,7 @@ impl IphlpNetworkAdapterInfo {
         };
         net_row.InterfaceIndex = self.ipv6_if_index;
         net_row.InterfaceLuid = self.luid.into();
-        net_row.PhysicalAddress.copy_from_slice(&hw_address);
-        net_row.PhysicalAddressLength = 6;
+        set_physical_address(&mut net_row, hw_address);
         net_row.State = NlnsPermanent;
         unsafe {
             set_is_router(&mut net_row, true);

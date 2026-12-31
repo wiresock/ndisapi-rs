@@ -216,8 +216,8 @@ impl Ndisapi {
                                 let _ = unsafe { RegCloseKey(linkage_key) };
                             }
                         }
-                        let _ = unsafe { RegCloseKey(connection_key) };
                     }
+                    let _ = unsafe { RegCloseKey(connection_key) };
                     temp_buffer_size = temp_buffer.len() as u32;
                 }
 
@@ -334,7 +334,8 @@ impl Ndisapi {
 
         let mut value_type = REG_VALUE_TYPE::default();
         let mut data = vec![0u16; 256];
-        let mut data_size = data.len() as u32;
+        // The registry API counts bytes, while the buffer holds UTF-16 code units.
+        let mut data_size = (data.len() * size_of::<u16>()) as u32;
         let mut friendly_name = String::default();
 
         if result.is_ok() {
@@ -351,7 +352,8 @@ impl Ndisapi {
             .ok();
 
             if result.is_ok() {
-                friendly_name = if let Ok(name) = String::from_utf16(&data[..data_size as usize]) {
+                let name_len = data_size as usize / size_of::<u16>();
+                friendly_name = if let Ok(name) = String::from_utf16(&data[..name_len]) {
                     name.trim_end_matches(char::from(0)).to_string()
                 } else {
                     String::default()

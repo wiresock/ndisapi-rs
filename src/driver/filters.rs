@@ -18,6 +18,8 @@
 //!   layers and the filter action to be taken.
 //! * [`StaticFilterTable`] - Represents a table of static filters, used for managing multiple static filter entries.
 
+use std::mem::{offset_of, size_of};
+
 // Import required external crates and types
 use windows::{Win32::Networking::WinSock::IN6_ADDR, Win32::Networking::WinSock::IN_ADDR};
 
@@ -812,6 +814,24 @@ impl<const N: usize> StaticFilterTable<N> {
             padding: 0u32,
             static_filters,
         }
+    }
+
+    /// Returns the size in bytes of the header and the first `table_size` rows, or `None` if the
+    /// table is empty or `table_size` exceeds the number of rows.
+    pub(crate) fn request_size(&self) -> Option<usize> {
+        let rows = self.table_size as usize;
+        (rows != 0 && rows <= N)
+            .then(|| offset_of!(Self, static_filters) + rows * size_of::<StaticFilter>())
+    }
+
+    /// Checks that a table filled by the driver, which wrote `bytes_returned` bytes, contains all the
+    /// rows that `table_size` announces.
+    pub(crate) fn is_reply_valid(&self, bytes_returned: usize) -> bool {
+        bytes_returned
+            .checked_sub(offset_of!(Self, static_filters))
+            .is_some_and(|bytes| {
+                self.table_size as usize <= (bytes / size_of::<StaticFilter>()).min(N)
+            })
     }
 }
 

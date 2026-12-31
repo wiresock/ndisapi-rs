@@ -43,7 +43,8 @@ smoltcp = "0.14.0"
 prettytable-rs = "0.10.0"
 crossterm = "0.29.0"
 
-# Same crate as in [dependencies]; adds the console API needed only by the firewall example.
+# Same crate as in [dependencies]; adds the console API needed only by the firewall example
+# and the named pipes needed only by the tests.
 [dev-dependencies.windows]
 version = "0.101.0"
-features = ["Win32_System_Console"]
+features = ["Win32_System_Console", "Win32_System_Pipes"]

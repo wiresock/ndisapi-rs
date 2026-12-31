@@ -10,7 +10,7 @@
 //! submodule.
 
 // Import required external crates and types
-use std::mem::size_of;
+use std::mem::{offset_of, size_of, size_of_val};
 use windows::{
     core::Result,
     Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INVALID_PARAMETER, HANDLE},
@@ -439,6 +439,24 @@ pub struct EthMRequest<'a, const N: usize> {
 
 /// Provides methods for manipulating the `EthPacketMut` instances within an `EthMRequestMut`.
 impl<'a, const N: usize> EthMRequestMut<'a, N> {
+    /// Returns the size in bytes of the part of the request that holds the first `packet_number`
+    /// packets, or `None` if the request is empty or any of those slots has no buffer.
+    ///
+    /// The driver dereferences the first `packet_number` slots, so a request must not be issued
+    /// unless they are all filled. A partially drained request can violate that.
+    pub(crate) fn request_size(&self) -> Option<usize> {
+        let packets = self.packets.get(..self.packet_number as usize)?;
+        if packets.is_empty() || packets.iter().any(|packet| packet.buffer.is_none()) {
+            return None;
+        }
+        Some(offset_of!(Self, packets) + size_of_val(packets))
+    }
+
+    /// Resets the number of successfully processed packets.
+    pub(crate) fn clear_packet_success(&mut self) {
+        self.packet_success = 0;
+    }
+
     /// Creates a new `EthMRequestMut` with the specified adapter handle.
     ///
     /// All packets in the request are initialized to empty.
@@ -673,6 +691,19 @@ impl<'a, const N: usize> EthMRequestMut<'a, N> {
 
 /// Provides methods for manipulating the `EthPacket` instances within an `EthMRequest`.
 impl<'a, const N: usize> EthMRequest<'a, N> {
+    /// Returns the size in bytes of the part of the request that holds the first `packet_number`
+    /// packets, or `None` if the request is empty or any of those slots has no buffer.
+    ///
+    /// The driver dereferences the first `packet_number` slots, so a request must not be issued
+    /// unless they are all filled. A partially drained request can violate that.
+    pub(crate) fn request_size(&self) -> Option<usize> {
+        let packets = self.packets.get(..self.packet_number as usize)?;
+        if packets.is_empty() || packets.iter().any(|packet| packet.buffer.is_none()) {
+            return None;
+        }
+        Some(offset_of!(Self, packets) + size_of_val(packets))
+    }
+
     /// Creates a new `EthMRequest` with the specified adapter handle.
     ///
     /// All packets in the request are initialized to empty.
@@ -948,6 +979,12 @@ impl<T> PacketOidData<T> {
             data,
         }
     }
+
+    /// Checks that `length` describes a non-empty part of `data`.
+    pub(crate) fn is_length_valid(&self) -> bool {
+        let length = self.length as usize;
+        length != 0 && length <= size_of::<T>()
+    }
 }
 
 /// This structure contains information about a RAS (Remote Access Service) link.
@@ -1065,5 +1102,43 @@ mod tests {
                 + 2 * std::mem::size_of::<u32>(),
             std::mem::size_of::<EthMRequest<1>>()
         );
+    }
+
+    #[test]
+    fn request_size_covers_only_filled_slots() {
+        let mut buffers = [IntermediateBuffer::default(); 3];
+        let slot = size_of::<EthPacketMut>();
+        let header = size_of::<EthMRequestMut<0>>();
+
+        let mut request =
+            EthMRequestMut::<4>::from_iter(HANDLE::default(), buffers.iter_mut().take(3));
+        assert_eq!(request.request_size(), Some(header + 3 * slot));
+
+        // Draining the first packet leaves a hole in front of the two others.
+        request.packet_success = 1;
+        let drained = request.drain_success().next().unwrap();
+        assert_eq!(request.get_packet_number(), 2);
+        assert_eq!(request.request_size(), None);
+
+        request.push(drained).unwrap();
+        assert_eq!(request.request_size(), Some(header + 3 * slot));
+
+        request.reset();
+        assert_eq!(request.request_size(), None);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn layout_matches_driver_header() {
+        assert_eq!(size_of::<TcpAdapterList>(), 8836);
+        assert_eq!(size_of::<IntermediateBuffer>(), 1566);
+        assert_eq!(size_of::<AdapterMode>(), 12);
+        assert_eq!(size_of::<AdapterEvent>(), 16);
+        assert_eq!(size_of::<EthRequest>(), 16);
+        assert_eq!(size_of::<EthMRequest<1>>(), 24);
+        assert_eq!(offset_of!(EthMRequest<1>, packets), 16);
+        assert_eq!(size_of::<RasLinkInformation>(), 2072);
+        assert_eq!(size_of::<RasLinks>(), 530436);
+        assert_eq!(offset_of!(PacketOidData<u32>, data), 16);
     }
 }

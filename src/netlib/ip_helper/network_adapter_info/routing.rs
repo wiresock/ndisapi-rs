@@ -1,3 +1,4 @@
+use super::util::table_rows;
 use crate::{IfLuid, IphlpNetworkAdapterInfo};
 use ipnetwork::IpNetwork;
 use std::collections::VecDeque;
@@ -186,14 +187,11 @@ impl IphlpNetworkAdapterInfo {
 
         match unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) }.ok() {
             Ok(_) => {
-                let num_entries = unsafe { (*table).NumEntries };
-
                 // Track whether every matching route was removed successfully rather than
                 // unconditionally returning `true` and silently dropping individual failures.
                 let mut success = true;
-                for i in 0..num_entries {
-                    let entry = unsafe { &mut (*table).Table[i as usize] };
-
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid {
                         success &= unsafe { DeleteIpForwardEntry2(entry) }.is_ok();
                     }

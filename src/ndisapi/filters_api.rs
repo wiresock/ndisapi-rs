@@ -6,14 +6,29 @@
 //! (NDISAPI) that provides high-level API for the Windows packet Filter on Windows.
 //!
 
-use std::mem::size_of;
+use windows::core::Result;
 
-use windows::{core::Result, Win32::System::IO::DeviceIoControl};
-
+use super::io_control::{invalid_data, invalid_parameter};
 use super::Ndisapi;
 use crate::driver::*;
 
 impl Ndisapi {
+    /// Reads the static filter table and checks that the reply describes only rows it contains.
+    fn read_packet_filter_table<const N: usize>(
+        &self,
+        code: u32,
+        filter_table: &mut StaticFilterTable<N>,
+    ) -> Result<()> {
+        // SAFETY: every byte pattern is a valid `StaticFilterTable`.
+        let bytes_returned = unsafe { self.control_out(code, filter_table)? };
+
+        if filter_table.is_reply_valid(bytes_returned) {
+            Ok(())
+        } else {
+            Err(invalid_data())
+        }
+    }
+
     /// This function retrieves the static filter table from the NDIS filter driver and stores it in
     /// the provided `filter_table` argument.
     ///
@@ -33,21 +48,7 @@ impl Ndisapi {
         &self,
         filter_table: &mut StaticFilterTable<N>,
     ) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_GET_PACKET_FILTERS,
-                None,
-                0,
-                Some(filter_table as *mut StaticFilterTable<N> as *mut std::ffi::c_void),
-                size_of::<StaticFilterTable<N>>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.read_packet_filter_table(IOCTL_NDISRD_GET_PACKET_FILTERS, filter_table)
     }
 
     /// This function retrieves the static filter table from the NDIS filter driver, stores it in
@@ -69,21 +70,7 @@ impl Ndisapi {
         &self,
         filter_table: &mut StaticFilterTable<N>,
     ) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_GET_PACKET_FILTERS_RESET_STATS,
-                None,
-                0,
-                Some(filter_table as *mut StaticFilterTable<N> as *mut std::ffi::c_void),
-                size_of::<StaticFilterTable<N>>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.read_packet_filter_table(IOCTL_NDISRD_GET_PACKET_FILTERS_RESET_STATS, filter_table)
     }
 
     /// This function retrieves the size of the static filter table from the NDIS filter driver.
@@ -95,21 +82,9 @@ impl Ndisapi {
     pub fn get_packet_filter_table_size(&self) -> Result<usize> {
         let mut size = 0u32;
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE,
-                None,
-                0,
-                Some(&mut size as *mut u32 as *mut std::ffi::c_void),
-                size_of::<u32>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(size as usize),
-            Err(e) => Err(e),
-        }
+        // SAFETY: every byte pattern is a valid `u32`.
+        unsafe { self.control_out(IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE, &mut size)? };
+        Ok(size as usize)
     }
 
     /// This function resets the static filter table in the NDIS filter driver, effectively
@@ -119,21 +94,7 @@ impl Ndisapi {
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn reset_packet_filter_table(&self) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_RESET_PACKET_FILTERS,
-                None,
-                0,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.control(IOCTL_NDISRD_RESET_PACKET_FILTERS)
     }
 
     /// This function takes a static filter table and sets it as the current filter table
@@ -154,21 +115,10 @@ impl Ndisapi {
         &self,
         filter_table: &StaticFilterTable<N>,
     ) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SET_PACKET_FILTERS,
-                Some(filter_table as *const StaticFilterTable<N> as *const std::ffi::c_void),
-                size_of::<StaticFilterTable<N>>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let size = filter_table.request_size().ok_or_else(invalid_parameter)?;
+
+        // SAFETY: `request_size` never exceeds the size of the table, which contains no pointers.
+        unsafe { self.control_in_sized(IOCTL_NDISRD_SET_PACKET_FILTERS, filter_table, size) }
     }
 
     /// Adds a single static filter to the front (highest priority) of the static packet filter
@@ -182,21 +132,8 @@ impl Ndisapi {
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn add_packet_filter_front(&self, filter: &StaticFilter) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT,
-                Some(filter as *const StaticFilter as *const std::ffi::c_void),
-                size_of::<StaticFilter>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT, filter) }
     }
 
     /// Adds a single static filter to the back (lowest priority) of the static packet filter
@@ -210,21 +147,8 @@ impl Ndisapi {
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn add_packet_filter_back(&self, filter: &StaticFilter) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_ADD_PACKET_FILTER_BACK,
-                Some(filter as *const StaticFilter as *const std::ffi::c_void),
-                size_of::<StaticFilter>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_ADD_PACKET_FILTER_BACK, filter) }
     }
 
     /// Inserts a single static filter at the specified zero-based position in the static
@@ -242,21 +166,8 @@ impl Ndisapi {
     pub fn insert_packet_filter(&self, filter: &StaticFilter, position: u32) -> Result<()> {
         let driver_data = StaticFilterWithPosition::new(*filter, position);
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_INSERT_FILTER_BY_INDEX,
-                Some(&driver_data as *const StaticFilterWithPosition as *const std::ffi::c_void),
-                size_of::<StaticFilterWithPosition>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_INSERT_FILTER_BY_INDEX, &driver_data) }
     }
 
     /// Removes the static filter at the given zero-based index from the static packet filter
@@ -270,21 +181,8 @@ impl Ndisapi {
     ///
     /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
     pub fn remove_packet_filter(&self, filter_index: u32) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX,
-                Some(&filter_index as *const u32 as *const std::ffi::c_void),
-                size_of::<u32>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX, &filter_index) }
     }
 
     /// Sets the state of the packet filter cache in the NDIS filter driver.
@@ -303,21 +201,8 @@ impl Ndisapi {
     pub fn set_packet_filter_cache_state(&self, state: bool) -> Result<()> {
         let state: u32 = state as u32;
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SET_FILTER_CACHE_STATE,
-                Some(&state as *const u32 as *const std::ffi::c_void),
-                size_of::<u32>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_SET_FILTER_CACHE_STATE, &state) }
     }
 
     /// Enables the packet filter cache in the NDIS filter driver.
@@ -354,21 +239,8 @@ impl Ndisapi {
     pub fn set_packet_fragment_cache_state(&self, state: bool) -> Result<()> {
         let state: u32 = state as u32;
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SET_FRAGMENT_CACHE_STATE,
-                Some(&state as *const u32 as *const std::ffi::c_void),
-                size_of::<u32>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_SET_FRAGMENT_CACHE_STATE, &state) }
     }
 
     /// Enables the packet fragment cache in the NDIS filter driver.

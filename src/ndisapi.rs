@@ -9,6 +9,7 @@
 //! - fastio_api: Fast I/O operations
 //! - filters_api: Filter management and manipulation
 //! - io_api: Basic I/O operations
+//! - io_control: Synchronous device I/O control used by the other submodules
 //! - static_api: Static and Registry related methods for the NDISAPI
 //!
 //! For a detailed description of each submodule and the `Ndisapi` struct, refer to their respective documentation within the module.
@@ -29,6 +30,7 @@ mod defs;
 mod fastio_api;
 mod filters_api;
 mod io_api;
+mod io_control;
 mod static_api;
 
 // Re-exports the `driver` submodule

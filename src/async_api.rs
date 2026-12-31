@@ -15,12 +15,12 @@ use crate::{
     ndisapi::{self, FilterFlags},
     IntermediateBuffer,
 };
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use std::sync::Arc;
 use windows::{
     core::Result,
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WIN32_ERROR},
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WIN32_ERROR},
         System::Threading::CreateEventW,
     },
 };
@@ -29,6 +29,40 @@ use self::win32_event_stream::Win32EventStream;
 
 // Submodules
 mod win32_event_stream;
+
+/// Calls `read` until it succeeds, waiting for `events` while the adapter queue is empty.
+///
+/// An event only says that packets were queued at some point. An earlier read may already have taken
+/// them, and a read from an empty queue fails, so such a failure is a reason to wait again and not an
+/// error. `queue_size` tells it apart from a failure that waiting would not cure.
+async fn read_when_available<T>(
+    events: &mut (impl Stream<Item = Result<()>> + Unpin),
+    mut read: impl FnMut() -> Result<T>,
+    queue_size: impl Fn() -> Result<u32>,
+) -> Result<T> {
+    let mut retried = false;
+
+    loop {
+        let error = match read() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+
+        match queue_size() {
+            Ok(0) => {
+                retried = false;
+                match events.next().await {
+                    Some(result) => result?,
+                    // The stream is exhausted. This should never happen in our case.
+                    None => return Err(WIN32_ERROR(0u32).into()),
+                }
+            }
+            // A packet may have been queued right after the read, so give the read another chance.
+            Ok(_) if !retried => retried = true,
+            _ => return Err(error),
+        }
+    }
+}
 
 /// The struct AsyncNdisapiAdapter represents a network adapter with its associated driver and relevant handles.
 pub struct AsyncNdisapiAdapter {
@@ -125,8 +159,8 @@ impl AsyncNdisapiAdapter {
     /// Asynchronously reads a packet from the network adapter, filling the provided `IntermediateBuffer`.
     ///
     /// This function initializes an `EthRequestMut` with the handle to the adapter and the provided `IntermediateBuffer`.
-    /// Then it tries to read a packet from the network adapter. If the initial read operation fails,
-    /// the function awaits the next event from the `Win32EventStream` before retrying the read operation.
+    /// Then it tries to read a packet from the network adapter. If the adapter has no packets queued,
+    /// the function awaits events from the `Win32EventStream` until a packet can be read.
     ///
     /// # Arguments
     ///
@@ -147,37 +181,25 @@ impl AsyncNdisapiAdapter {
     /// Returns `Ok(())` if the packet is successfully read from the network adapter.
     pub async fn read_packet(&mut self, packet: &mut IntermediateBuffer) -> Result<()> {
         let driver = self.driver.clone();
+        let adapter_handle = self.adapter_handle;
 
         // Initialize EthPacketMut to pass to driver API
-        let mut request = ndisapi::EthRequestMut::new(self.adapter_handle);
+        let mut request = ndisapi::EthRequestMut::new(adapter_handle);
         request.set_packet(packet);
 
-        // First try to read packet
-        if driver.read_packet(&mut request).is_ok() {
-            return Ok(());
-        }
-
-        // Wait for packet event
-        match self.notif.next().await {
-            Some(result) => match result {
-                Ok(_) => match driver.read_packet(&mut request) {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            },
-            None => {
-                // The stream is exhausted. This should never happen in our case.
-                Err(WIN32_ERROR(0u32).into())
-            }
-        }
+        read_when_available(
+            &mut self.notif,
+            || driver.read_packet(&mut request),
+            || driver.get_adapter_packet_queue_size(adapter_handle),
+        )
+        .await
     }
 
     /// Asynchronously reads a number of packets from the network adapter and returns the number of packets successfully read.
     ///
     /// This function creates an `EthMRequestMut` with the provided `IntermediateBuffer`s and the handle to the adapter.
-    /// It then attempts to read packets from the network adapter. If the initial read operation fails,
-    /// the function waits for a packet event before retrying the read operation.
+    /// It then attempts to read packets from the network adapter. If the adapter has no packets queued,
+    /// the function waits for packet events until packets can be read.
     ///
     /// # Arguments
     ///
@@ -204,30 +226,23 @@ impl AsyncNdisapiAdapter {
         packets: impl IntoIterator<Item = &'a mut IntermediateBuffer>,
     ) -> Result<usize> {
         let driver = self.driver.clone();
+        let adapter_handle = self.adapter_handle;
 
         // Initialize EthMPacket to pass to driver API.
         let mut request =
-            ndisapi::EthMRequestMut::<N>::from_iter(self.adapter_handle, packets.into_iter());
+            ndisapi::EthMRequestMut::<N>::from_iter(adapter_handle, packets.into_iter());
 
-        // first try to read packets
-        if driver.read_packets(&mut request).is_ok() {
-            return Ok(request.get_packet_success() as usize);
+        // Nothing can be read into an empty request, so do not wait for packets either.
+        if request.get_packet_number() == 0 {
+            return Err(ERROR_INVALID_PARAMETER.into());
         }
 
-        // Wait for packet event
-        match self.notif.next().await {
-            Some(result) => match result {
-                Ok(_) => match driver.read_packets(&mut request) {
-                    Ok(_) => Ok(request.get_packet_success() as usize),
-                    Err(err) => Err(err),
-                },
-                Err(e) => Err(e),
-            },
-            None => {
-                // The stream is exhausted. This should never happen in our case.
-                Err(WIN32_ERROR(0u32).into())
-            }
-        }
+        read_when_available(
+            &mut self.notif,
+            || driver.read_packets(&mut request),
+            || driver.get_adapter_packet_queue_size(adapter_handle),
+        )
+        .await
     }
 
     /// Sends an Ethernet packet to the network adapter.
@@ -396,5 +411,68 @@ impl Drop for AsyncNdisapiAdapter {
         _ = self
             .driver
             .set_packet_event(self.adapter_handle, HANDLE(std::ptr::null_mut()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{executor::block_on, stream};
+    use std::cell::Cell;
+    use windows::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE};
+
+    /// Runs `read_when_available` against scripted read results and queue sizes, and returns the
+    /// outcome with the number of events left unconsumed out of `events`.
+    fn run(
+        reads: Vec<Result<u32>>,
+        sizes: Vec<Result<u32>>,
+        events: usize,
+    ) -> (Result<u32>, usize) {
+        let consumed = Cell::new(0);
+        let mut events_stream =
+            stream::iter((0..events).map(|_| Ok(()))).inspect(|_| consumed.set(consumed.get() + 1));
+        let mut reads = reads.into_iter();
+        let sizes = std::cell::RefCell::new(sizes.into_iter());
+
+        let result = block_on(read_when_available(
+            &mut events_stream,
+            || reads.next().expect("unexpected read"),
+            || {
+                sizes
+                    .borrow_mut()
+                    .next()
+                    .expect("unexpected queue size query")
+            },
+        ));
+        (result, events - consumed.get())
+    }
+
+    fn empty() -> Result<u32> {
+        Err(ERROR_GEN_FAILURE.into())
+    }
+
+    #[test]
+    fn stale_event_does_not_surface_as_an_error() {
+        // The first event was left over from packets that an earlier read has taken.
+        let (result, left) = run(vec![empty(), empty(), Ok(3)], vec![Ok(0), Ok(0)], 3);
+        assert_eq!(result, Ok(3));
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn packet_queued_after_the_read_is_not_waited_for() {
+        let (result, left) = run(vec![empty(), Ok(1)], vec![Ok(1)], 1);
+        assert_eq!(result, Ok(1));
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn persistent_failures_are_reported() {
+        let (result, _) = run(vec![empty(), empty()], vec![Ok(1), Ok(1)], 1);
+        assert_eq!(result, empty());
+
+        let (result, left) = run(vec![empty()], vec![Err(ERROR_INVALID_HANDLE.into())], 1);
+        assert_eq!(result, empty());
+        assert_eq!(left, 1);
     }
 }

@@ -1,3 +1,4 @@
+use super::util::table_rows;
 use crate::IfLuid;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -185,8 +186,8 @@ impl IphlpNetworkAdapterInfo {
                 // Accumulate per-entry results so a single failed deletion is reported instead of
                 // being masked by an unconditional `true`.
                 let mut success = true;
-                for i in 0..unsafe { (*table).NumEntries } {
-                    let entry = unsafe { &mut (*table).Table[i as usize] };
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid {
                         success &= unsafe { DeleteUnicastIpAddressEntry(entry) }.is_ok();
                     }
@@ -221,9 +222,8 @@ impl IphlpNetworkAdapterInfo {
                 // Report failure if a matching entry could not be deleted instead of always
                 // returning `true`.
                 let mut success = true;
-                for i in 0..unsafe { (*table).NumEntries } {
-                    let entry = unsafe { &(*table).Table[i as usize] };
-
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid
                         && Ipv4Addr::from(
                             unsafe { entry.Address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes(),
@@ -263,9 +263,8 @@ impl IphlpNetworkAdapterInfo {
                 // Report failure if a matching entry could not be deleted instead of always
                 // returning `true`.
                 let mut success = true;
-                for i in 0..unsafe { (*table).NumEntries } {
-                    let entry = unsafe { &(*table).Table[i as usize] };
-
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid
                         && Ipv6Addr::from(unsafe { entry.Address.Ipv6.sin6_addr.u.Byte }) == address
                     {
@@ -290,13 +289,9 @@ impl IphlpNetworkAdapterInfo {
 
         match unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) }.ok() {
             Ok(_) => {
-                let num_entries = unsafe { (*table).NumEntries };
-
                 // Iterate through all entries in the table
-                let table_slice = unsafe {
-                    std::slice::from_raw_parts((*table).Table.as_ptr(), num_entries as usize)
-                };
-                for entry in table_slice {
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     // Check if this entry belongs to our adapter
                     if IfLuid::from(entry.InterfaceLuid) == self.luid {
                         let prefix_length = entry.OnLinkPrefixLength;

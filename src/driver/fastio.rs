@@ -9,6 +9,8 @@
 //! For a detailed description of each structure, refer to their respective documentation within the
 //! submodule.
 
+use std::mem::size_of;
+
 use super::base::*;
 
 /// This structure contains the fields that make up the FastIoWriteUnion when accessed separately.
@@ -85,8 +87,24 @@ impl<const N: usize> Default for FastIoSection<N> {
 pub struct InitializeFastIoParams<const N: usize> {
     /// header_ptr: A mutable pointer to a FastIoSection of size N.
     pub header_ptr: *mut FastIoSection<N>,
-    /// data_size: A u32 representing the data size of the Fast I/O section.
+    /// data_size: A u32 representing the size of the Fast I/O section in bytes, header included.
     pub data_size: u32,
+}
+
+impl<const N: usize> InitializeFastIoParams<N> {
+    /// Describes `section` to the driver.
+    ///
+    /// Returns `None` if the pointer is null, the section holds no packets, or its size in bytes does
+    /// not fit the request.
+    pub(crate) fn new(section: *mut FastIoSection<N>) -> Option<Self> {
+        if section.is_null() || N == 0 {
+            return None;
+        }
+        Some(Self {
+            header_ptr: section,
+            data_size: u32::try_from(size_of::<FastIoSection<N>>()).ok()?,
+        })
+    }
 }
 
 /// A Rust struct that represents an unsorted read request.
@@ -111,4 +129,31 @@ pub struct UnsortedReadRequest<'a, const N: usize> {
     pub packets: Option<&'a [Option<&'a mut IntermediateBuffer>; N]>,
     /// packets_num: A u32 representing the number of packets in the request.
     pub packets_num: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_io_section_size_is_in_bytes() {
+        assert_eq!(size_of::<FastIoSectionHeader>(), 8);
+
+        let mut section = FastIoSection::<2>::default();
+        let params = InitializeFastIoParams::new(&raw mut section).unwrap();
+        assert_eq!(
+            { params.data_size } as usize,
+            size_of::<FastIoSectionHeader>() + 2 * size_of::<IntermediateBuffer>()
+        );
+        assert!(InitializeFastIoParams::<2>::new(std::ptr::null_mut()).is_none());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn layout_matches_driver_header() {
+        assert_eq!(size_of::<FastIoSection<1>>(), 1574);
+        assert_eq!(size_of::<InitializeFastIoParams<1>>(), 12);
+        assert_eq!(size_of::<UnsortedReadRequest<1>>(), 12);
+        assert_eq!(size_of::<UnsortedSendRequest<1>>(), 12);
+    }
 }

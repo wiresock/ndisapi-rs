@@ -1,0 +1,388 @@
+//! # Submodule: Synchronous device I/O control
+//!
+//! The driver handle is opened with `FILE_FLAG_OVERLAPPED`, and for such a handle Windows requires
+//! every `DeviceIoControl` call to supply an `OVERLAPPED` structure; without one the call may
+//! report completion before the request has finished. This submodule provides the single place
+//! that issues a request and waits for its terminal status, so that the buffers a caller lends
+//! to the driver are never released while the driver is still using them.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use windows::{
+    core::{Error, Owned, Result},
+    Win32::{
+        Foundation::{ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, HANDLE},
+        System::{
+            Threading::CreateEventW,
+            IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED},
+        },
+    },
+};
+
+use super::Ndisapi;
+
+thread_local! {
+    /// Completion event reused by all requests of a thread. A thread has at most one request
+    /// outstanding, because `device_io_control` returns only after terminal completion.
+    static COMPLETION_EVENT: Result<Owned<HANDLE>> = create_event();
+}
+
+fn create_event() -> Result<Owned<HANDLE>> {
+    // SAFETY: the handle returned by `CreateEventW` is not owned by anything else.
+    unsafe { CreateEventW(None, true, false, None).map(|event| Owned::new(event)) }
+}
+
+/// Error for a request that is rejected before it reaches the driver.
+pub(super) fn invalid_parameter() -> Error {
+    ERROR_INVALID_PARAMETER.into()
+}
+
+/// Error for a driver reply that contradicts the request it answers.
+pub(super) fn invalid_data() -> Error {
+    ERROR_INVALID_DATA.into()
+}
+
+/// Issues a device I/O control request and waits for its terminal status.
+///
+/// Returns the number of bytes written to the output buffer.
+///
+/// # Safety
+///
+/// `input` must be valid for reads of `input_size` bytes and `output` must be valid for writes of
+/// `output_size` bytes (both may be null when the size is zero). Everything the request refers to
+/// indirectly must satisfy the contract of the control code.
+unsafe fn device_io_control(
+    device: HANDLE,
+    code: u32,
+    input: *const c_void,
+    input_size: usize,
+    output: *mut c_void,
+    output_size: usize,
+) -> Result<usize> {
+    let input_size = u32::try_from(input_size).map_err(|_| invalid_parameter())?;
+    let output_size = u32::try_from(output_size).map_err(|_| invalid_parameter())?;
+
+    let issue = |event: HANDLE| {
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut bytes_returned = 0u32;
+
+        // SAFETY: the buffers are valid per this function's contract, and `overlapped` and
+        // `bytes_returned` outlive the request because a pending request is waited for below.
+        let result = unsafe {
+            DeviceIoControl(
+                device,
+                code,
+                (!input.is_null()).then_some(input),
+                input_size,
+                (!output.is_null()).then_some(output),
+                output_size,
+                Some(&mut bytes_returned),
+                Some(&mut overlapped),
+            )
+        };
+
+        match result {
+            Ok(()) => Ok(bytes_returned as usize),
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                // SAFETY: `overlapped` belongs to the request that has just been issued.
+                unsafe { GetOverlappedResult(device, &overlapped, &mut bytes_returned, true)? };
+                Ok(bytes_returned as usize)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match COMPLETION_EVENT
+        .try_with(|event| event.as_ref().map(|event| **event).map_err(Clone::clone))
+    {
+        Ok(event) => issue(event?),
+        // The thread is exiting and its locals are gone, so use an event for this call only.
+        Err(_) => {
+            let event = create_event()?;
+            issue(*event)
+        }
+    }
+}
+
+impl Ndisapi {
+    /// Issues a request that carries no data in either direction.
+    pub(super) fn control(&self, code: u32) -> Result<()> {
+        // SAFETY: no buffers are passed.
+        unsafe {
+            device_io_control(
+                self.driver_handle,
+                code,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            )
+        }
+        .map(|_| ())
+    }
+
+    /// Issues a request that only passes `input` to the driver.
+    ///
+    /// # Safety
+    ///
+    /// Everything `input` refers to must satisfy the contract of the control code.
+    pub(super) unsafe fn control_in<I>(&self, code: u32, input: &I) -> Result<()> {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.control_in_sized(code, input, size_of::<I>()) }
+    }
+
+    /// Issues a request that only passes the leading `size` bytes of `input` to the driver.
+    ///
+    /// # Safety
+    ///
+    /// Everything that part of `input` refers to must satisfy the contract of the control code.
+    pub(super) unsafe fn control_in_sized<I>(
+        &self,
+        code: u32,
+        input: &I,
+        size: usize,
+    ) -> Result<()> {
+        assert!(size <= size_of::<I>());
+        // SAFETY: `input` is valid for reads of `size` bytes.
+        unsafe {
+            device_io_control(
+                self.driver_handle,
+                code,
+                std::ptr::from_ref(input).cast(),
+                size,
+                std::ptr::null_mut(),
+                0,
+            )
+        }
+        .map(|_| ())
+    }
+
+    /// Issues a request that only receives `output`, and returns the number of bytes written.
+    ///
+    /// # Safety
+    ///
+    /// Every byte pattern must be a valid `O`.
+    pub(super) unsafe fn control_out<O>(&self, code: u32, output: &mut O) -> Result<usize> {
+        // SAFETY: `output` is valid for writes of its own size.
+        unsafe {
+            device_io_control(
+                self.driver_handle,
+                code,
+                std::ptr::null(),
+                0,
+                std::ptr::from_mut(output).cast(),
+                size_of::<O>(),
+            )
+        }
+    }
+
+    /// Issues a request that passes `input` and receives `output`, and returns the number of bytes
+    /// written.
+    ///
+    /// # Safety
+    ///
+    /// Every byte pattern must be a valid `O`.
+    pub(super) unsafe fn control_in_out<I, O>(
+        &self,
+        code: u32,
+        input: &I,
+        output: &mut O,
+    ) -> Result<usize> {
+        // SAFETY: both references are valid for their own size.
+        unsafe {
+            device_io_control(
+                self.driver_handle,
+                code,
+                std::ptr::from_ref(input).cast(),
+                size_of::<I>(),
+                std::ptr::from_mut(output).cast(),
+                size_of::<O>(),
+            )
+        }
+    }
+
+    /// Issues a request that uses `buffer` as both input and output, and returns the number of
+    /// bytes written.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must remain a valid `T` whatever the driver writes to it, and everything it refers
+    /// to must satisfy the contract of the control code.
+    pub(super) unsafe fn control_inout<T>(&self, code: u32, buffer: &mut T) -> Result<usize> {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.control_inout_sized(code, buffer, size_of::<T>()) }
+    }
+
+    /// Same as [`Self::control_inout`] for the leading `size` bytes of `buffer`.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::control_inout`].
+    pub(super) unsafe fn control_inout_sized<T>(
+        &self,
+        code: u32,
+        buffer: &mut T,
+        size: usize,
+    ) -> Result<usize> {
+        assert!(size <= size_of::<T>());
+        let buffer: *mut c_void = std::ptr::from_mut(buffer).cast();
+        // SAFETY: `buffer` is valid for reads and writes of `size` bytes.
+        unsafe { device_io_control(self.driver_handle, code, buffer, size, buffer, size) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::{
+        core::{HRESULT, PCWSTR},
+        Win32::{
+            Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE},
+            Storage::FileSystem::{
+                CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_NONE,
+                OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+            },
+            System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE},
+        },
+    };
+
+    /// Completes only when a client connects to the pipe, so it stays pending until then.
+    const FSCTL_PIPE_LISTEN: u32 = 0x0011_0008;
+
+    /// Creates an overlapped pipe, which stands in for the driver handle.
+    fn pipe(name: &str) -> (Ndisapi, Vec<u16>) {
+        let name: Vec<u16> = format!(r"\\.\pipe\ndisapi-rs-{}-{name}", std::process::id())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE,
+                1,
+                0,
+                0,
+                0,
+                None,
+            )
+        };
+        assert!(!handle.is_invalid());
+        (
+            Ndisapi {
+                driver_handle: handle,
+                registry_key: vec![0],
+            },
+            name,
+        )
+    }
+
+    fn code<T: std::fmt::Debug>(result: Result<T>) -> HRESULT {
+        result.unwrap_err().code()
+    }
+
+    #[test]
+    fn pending_request_is_waited_for() {
+        const DELAY: Duration = Duration::from_millis(200);
+        let (api, name) = pipe("pending");
+
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(DELAY);
+            let client = unsafe {
+                CreateFileW(
+                    PCWSTR(name.as_ptr()),
+                    FILE_GENERIC_READ.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    Default::default(),
+                    None,
+                )
+            }
+            .unwrap();
+            unsafe { Owned::new(client) }.0 as usize
+        });
+
+        let start = Instant::now();
+        let result = api.control(FSCTL_PIPE_LISTEN);
+        assert!(start.elapsed() >= DELAY / 2, "returned while pending");
+        assert_eq!(result, Ok(()));
+        client.join().unwrap();
+
+        // The second request completes at once, and its status must not be mistaken for success.
+        let again = code(api.control(FSCTL_PIPE_LISTEN));
+        assert!(
+            again == ERROR_PIPE_CONNECTED.to_hresult() || again == ERROR_NO_DATA.to_hresult(),
+            "{again:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_requests_never_reach_the_driver() {
+        use crate::driver::*;
+        // The pipe rejects every driver request with a different error, which shows that these
+        // calls fail before anything is issued.
+        let (api, _name) = pipe("invalid");
+        let invalid = ERROR_INVALID_PARAMETER.to_hresult();
+        let adapter = HANDLE::default();
+        assert_ne!(code(api.get_version()), invalid);
+
+        let mut first = IntermediateBuffer::default();
+        let second = IntermediateBuffer::default();
+
+        assert_eq!(
+            code(api.read_packet(&mut EthRequestMut::new(adapter))),
+            invalid
+        );
+        assert_eq!(
+            code(api.send_packet_to_adapter(&EthRequest::new(adapter))),
+            invalid
+        );
+        assert_eq!(
+            code(api.send_packets_to_mstcp(&EthMRequest::<2>::new(adapter))),
+            invalid
+        );
+        assert_eq!(
+            code(api.read_packets(&mut EthMRequestMut::<2>::new(adapter))),
+            invalid
+        );
+
+        assert_eq!(code(api.read_packets_unsorted::<2>(&[None, None])), invalid);
+        assert_ne!(
+            code(api.read_packets_unsorted(&[Some(&mut first), None])),
+            invalid
+        );
+        assert_eq!(
+            code(api.send_packets_to_adapters_unsorted(&[Some(&second)], 2)),
+            invalid
+        );
+        assert_eq!(
+            code(api.send_packets_to_mstcp_unsorted(&[Some(&second), None], 2)),
+            invalid
+        );
+        assert_ne!(
+            code(api.send_packets_to_mstcp_unsorted(&[Some(&second), None], 1)),
+            invalid
+        );
+
+        let mut table = StaticFilterTable::<2>::new();
+        assert_ne!(code(api.set_packet_filter_table(&table)), invalid);
+        for size in [0, 3] {
+            table.table_size = size;
+            assert_eq!(code(api.set_packet_filter_table(&table)), invalid);
+        }
+
+        let null = std::ptr::null_mut::<FastIoSection<2>>();
+        assert_eq!(code(unsafe { api.initialize_fast_io(null) }), invalid);
+
+        let mut oid = PacketOidData::new(adapter, 0, 0u32);
+        oid.length = 5;
+        assert_eq!(code(unsafe { api.ndis_get_request(&mut oid) }), invalid);
+        assert_eq!(code(unsafe { api.ndis_set_request(&oid) }), invalid);
+    }
+}
