@@ -6,7 +6,6 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::{
-    Foundation::ERROR_OBJECT_ALREADY_EXISTS,
     NetworkManagement::IpHelper::{
         CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry, InitializeUnicastIpAddressEntry,
         MIB_UNICASTIPADDRESS_ROW,
@@ -36,7 +35,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// * `Option<MIB_UNICASTIPADDRESS_ROW>` - Returns `Some(MIB_UNICASTIPADDRESS_ROW)` if the
     ///   unicast address is successfully added to the network interface, or `None` if the
-    ///   operation fails.
+    ///   operation fails. An address that already exists on the interface is left unchanged and
+    ///   yields `None`, because its settings may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -67,17 +67,9 @@ impl IphlpNetworkAdapterInfo {
         address_row.OnLinkPrefixLength = prefix_length;
         address_row.DadState = IpDadStatePreferred;
 
-        // Call the CreateUnicastIpAddressEntry function (you need to implement this function)
-        match unsafe { CreateUnicastIpAddressEntry(&address_row).ok() } {
-            Ok(_) => Some(address_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(address_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateUnicastIpAddressEntry(&address_row) }
+            .is_ok()
+            .then_some(address_row)
     }
 
     /// Adds an IPv6 unicast address to the network interface.
@@ -96,7 +88,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// * `Option<MIB_UNICASTIPADDRESS_ROW>` - Returns `Some(MIB_UNICASTIPADDRESS_ROW)` if the
     ///   unicast address is successfully added to the network interface, or `None` if the
-    ///   operation fails.
+    ///   operation fails. An address that already exists on the interface is left unchanged and
+    ///   yields `None`, because its settings may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -131,16 +124,9 @@ impl IphlpNetworkAdapterInfo {
         address_row.OnLinkPrefixLength = prefix_length;
         address_row.DadState = IpDadStatePreferred;
 
-        match unsafe { CreateUnicastIpAddressEntry(&address_row) }.ok() {
-            Ok(_) => Some(address_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(address_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateUnicastIpAddressEntry(&address_row) }
+            .is_ok()
+            .then_some(address_row)
     }
 
     /// Removes a unicast IP address from the network adapter using a reference to a `MIB_UNICASTIPADDRESS_ROW`.

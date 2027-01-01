@@ -1,7 +1,6 @@
 use crate::IphlpNetworkAdapterInfo;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows::Win32::{
-    Foundation::ERROR_OBJECT_ALREADY_EXISTS,
     NetworkManagement::IpHelper::{
         CreateIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
     },
@@ -19,7 +18,9 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) on success, None on failure
+    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) if the route was created, None
+    ///   otherwise. A route that already exists is left unchanged and yields None, because its metric
+    ///   may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -41,16 +42,9 @@ impl IphlpNetworkAdapterInfo {
         forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
         forward_row.Origin = NlroManual;
 
-        match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-            Ok(_) => Some(forward_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(forward_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateIpForwardEntry2(&forward_row) }
+            .is_ok()
+            .then_some(forward_row)
     }
 
     /// Adds a default IPv6 gateway to the network interface.
@@ -61,7 +55,9 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) on success, None on failure
+    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) if the route was created, None
+    ///   otherwise. A route that already exists is left unchanged and yields None, because its metric
+    ///   may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -88,16 +84,9 @@ impl IphlpNetworkAdapterInfo {
         forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
         forward_row.Origin = NlroManual;
 
-        match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-            Ok(_) => Some(forward_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(forward_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateIpForwardEntry2(&forward_row) }
+            .is_ok()
+            .then_some(forward_row)
     }
 
     /// Configures the network interface as a default IPv4 gateway with the specified metric.
@@ -108,7 +97,9 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) on success, None on failure
+    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) if the route was created, None
+    ///   otherwise. A route that already exists is left unchanged and yields None, because its metric
+    ///   may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -131,16 +122,9 @@ impl IphlpNetworkAdapterInfo {
         forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
         forward_row.Origin = NlroManual;
 
-        match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-            Ok(_) => Some(forward_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(forward_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateIpForwardEntry2(&forward_row) }
+            .is_ok()
+            .then_some(forward_row)
     }
 
     /// Configures the network interface as a default IPv6 gateway with the specified metric.
@@ -151,7 +135,9 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) on success, None on failure
+    /// * `Option<MIB_IPFORWARD_ROW2>`: Some(MIB_IPFORWARD_ROW2) if the route was created, None
+    ///   otherwise. A route that already exists is left unchanged and yields None, because its metric
+    ///   may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -174,15 +160,8 @@ impl IphlpNetworkAdapterInfo {
         forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
         forward_row.Origin = NlroManual;
 
-        match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-            Ok(_) => Some(forward_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(forward_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateIpForwardEntry2(&forward_row) }
+            .is_ok()
+            .then_some(forward_row)
     }
 }

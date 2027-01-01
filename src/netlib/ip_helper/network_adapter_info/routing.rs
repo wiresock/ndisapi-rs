@@ -7,7 +7,6 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::{
-    Foundation::ERROR_OBJECT_ALREADY_EXISTS,
     NetworkManagement::IpHelper::{
         CreateIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
     },
@@ -25,7 +24,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: VecDeque of MIB_IPFORWARD_ROW2 on success
+    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: the routes that were created. Routes that already exist are
+    ///   left unchanged and are not included, because they do not belong to the caller.
     ///
     /// # Safety
     ///
@@ -60,13 +60,8 @@ impl IphlpNetworkAdapterInfo {
                 forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
                 forward_row.Origin = NlroManual;
 
-                match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-                    Ok(_) => ret_val.push_back(forward_row),
-                    Err(err) => {
-                        if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                            ret_val.push_back(forward_row);
-                        }
-                    }
+                if unsafe { CreateIpForwardEntry2(&forward_row) }.is_ok() {
+                    ret_val.push_back(forward_row);
                 }
             }
         }
@@ -82,7 +77,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: VecDeque of MIB_IPFORWARD_ROW2 on success
+    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: the routes that were created. Routes that already exist are
+    ///   left unchanged and are not included, because they do not belong to the caller.
     ///
     /// # Safety
     ///
@@ -112,13 +108,8 @@ impl IphlpNetworkAdapterInfo {
                 forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
                 forward_row.Origin = NlroManual;
 
-                match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-                    Ok(_) => return_value.push_back(forward_row),
-                    Err(err) => {
-                        if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                            return_value.push_back(forward_row);
-                        }
-                    }
+                if unsafe { CreateIpForwardEntry2(&forward_row) }.is_ok() {
+                    return_value.push_back(forward_row);
                 }
             }
         }
