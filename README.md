@@ -107,7 +107,7 @@ firewall> del 0
 firewall> quit
 ```
 
-`tcp`, `udp` and `icmp` rules match IPv4 only unless `--ipv6` or an IPv6 address is given; add the rule a second time with `--ipv6` to cover both. If the session modified the filter table, exiting clears the whole table, not only the rules added in that session, unless `--keep-rules` or `--allow-existing` was passed.
+`tcp`, `udp` and `icmp` rules match IPv4 only unless `--ipv6` or an IPv6 address is given; add the rule a second time with `--ipv6` to cover both. If the session modified the filter table, exiting clears the whole table, not only the rules added in that session, unless `--keep-rules` or `--allow-existing` was passed. Even then, the rules stay only while another program has the driver open, because the driver clears the table when the last program closes it. The adapters always return to their previous mode on exit, and rules apply only to adapters in tunnel mode.
 
 ## Demo
 

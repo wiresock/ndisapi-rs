@@ -17,9 +17,14 @@
 //!   exclusive use of the driver's global static filter table during the session, refuses to
 //!   start if the table is already non-empty unless `--allow-existing` is passed, and resets the
 //!   global table on exit only when this session modified it and neither `--keep-rules` nor
-//!   `--allow-existing` was specified. The adapters return to their previous mode in every case, so
-//!   rules that stay loaded have no effect until an adapter is in tunnel mode again. A packet filter cache that this session turned off is
-//!   turned back on in every case; the driver has no call to query the state it had before.
+//!   `--allow-existing` was specified. The adapters return to their previous mode in every case. A
+//!   packet filter cache that this session turned off is turned back on in every case; the driver has
+//!   no call to query the state it had before
+//!
+//! The driver itself clears the filter table and resets the adapter modes when the last program that
+//! has it open closes it. Rules kept with `--keep-rules` or `--allow-existing` therefore stay loaded
+//! only while another program has the driver open, and apply only to adapters in tunnel mode. If this
+//! process is killed while another program has the driver open, tunnel mode and the rules stay.
 
 use clap::Parser;
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
@@ -72,7 +77,7 @@ struct Cli {
     #[arg(short, long)]
     interface_index: Option<usize>,
 
-    /// Keep the rules in the driver after exiting (default: clear the whole filter table if this session modified it). They have no effect until an adapter is in tunnel mode again
+    /// Do not clear the filter table on exit (default: clear the whole table if this session modified it). The rules stay only while another program has the driver open, and apply only to adapters in tunnel mode
     #[arg(short, long, default_value_t = false)]
     keep_rules: bool,
 
@@ -1257,9 +1262,9 @@ fn cleanup_on_exit(
     match rule_result {
         Ok(()) if !flush => {
             let reason = if state.allow_existing || state.started_non_empty {
-                "preserving filter table (--allow-existing)."
+                "not clearing the filter table (--allow-existing); it stays only while another program has the driver open."
             } else if state.keep_rules {
-                "preserving rules (--keep-rules); they have no effect until an adapter is in tunnel mode."
+                "not clearing the rules (--keep-rules); they stay only while another program has the driver open."
             } else {
                 "no rules were modified; exiting."
             };
@@ -1415,7 +1420,7 @@ fn main() -> Result<()> {
         }
     } else if cli.keep_rules {
         println!(
-            "Note: --keep-rules is active; rules will remain loaded after exit, but have no effect until an adapter is in tunnel mode again."
+            "Note: --keep-rules is active; after exit, the rules stay only while another program has the driver open, and apply only to adapters in tunnel mode."
         );
     } else {
         println!(
