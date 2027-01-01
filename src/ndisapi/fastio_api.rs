@@ -154,7 +154,7 @@ fn leading_packets<T>(packets: &[Option<T>]) -> usize {
 /// Validates the packet counter returned for an unsorted request that offered `offered` packets.
 fn checked_count(bytes_returned: usize, count: u32, offered: usize) -> Result<usize> {
     // Reads and sends share one layout, in which the counter is the last field.
-    if bytes_returned >= size_of::<UnsortedSendRequest<1>>() && count as usize <= offered {
+    if bytes_returned == size_of::<UnsortedSendRequest<1>>() && count as usize <= offered {
         Ok(count as usize)
     } else {
         Err(invalid_data())
@@ -200,14 +200,18 @@ impl Ndisapi {
     ///
     /// # Returns
     ///
-    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error. A section that is
+    ///   null, empty or not aligned to four bytes is rejected with `ERROR_INVALID_PARAMETER`.
     ///
     /// # Safety
     ///
     /// The driver maps the section and accesses it asynchronously, and there is no request that
     /// unregisters it. The caller must guarantee that:
     ///
-    /// * `fast_io_section` points to a valid, writable `FastIoSection<N>`;
+    /// * `fast_io_section` points to a valid, writable `FastIoSection<N>` that is aligned to at least
+    ///   four bytes. Both sides access the header with interlocked 32-bit operations, and the packed
+    ///   type does not guarantee this alignment, so wrap it in a `#[repr(align(4))]` type or allocate
+    ///   it with a suitable layout;
     /// * the memory stays allocated and is not moved until this `Ndisapi` instance is dropped;
     /// * all access to the section meanwhile goes through raw pointers and follows the
     ///   synchronization protocol of the section header, because the driver writes to it.
@@ -237,14 +241,18 @@ impl Ndisapi {
     ///
     /// # Returns
     ///
-    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
+    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error. A section that is
+    ///   null, empty or not aligned to four bytes is rejected with `ERROR_INVALID_PARAMETER`.
     ///
     /// # Safety
     ///
     /// The driver maps the section and accesses it asynchronously, and there is no request that
     /// unregisters it. The caller must guarantee that:
     ///
-    /// * `fast_io_section` points to a valid, writable `FastIoSection<N>`;
+    /// * `fast_io_section` points to a valid, writable `FastIoSection<N>` that is aligned to at least
+    ///   four bytes. Both sides access the header with interlocked 32-bit operations, and the packed
+    ///   type does not guarantee this alignment, so wrap it in a `#[repr(align(4))]` type or allocate
+    ///   it with a suitable layout;
     /// * the memory stays allocated and is not moved until this `Ndisapi` instance is dropped;
     /// * all access to the section meanwhile goes through raw pointers and follows the
     ///   synchronization protocol of the section header, because the driver writes to it.
@@ -379,5 +387,20 @@ impl Ndisapi {
             packets,
             packets_num,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsorted_reply_must_have_the_exact_request_size() {
+        let size = size_of::<UnsortedSendRequest<1>>();
+        assert_eq!(checked_count(size, 2, 2).unwrap(), 2);
+        assert_eq!(checked_count(size, 0, 2).unwrap(), 0);
+        assert!(checked_count(size - 1, 2, 2).is_err());
+        assert!(checked_count(size + 1, 2, 2).is_err());
+        assert!(checked_count(size, 3, 2).is_err());
     }
 }

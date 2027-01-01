@@ -39,8 +39,9 @@ ndisapi = "0.9.0"
 - `set_hw_packet_filter_event` takes the adapter handle as its first argument.
 - `read_packets_unsorted` takes `&mut` to the array of buffers, because the driver writes to them. For the same reason, `UnsortedReadRequest` holds a mutable reference, has a second lifetime parameter and is no longer `Copy` or `Clone`.
 - `AsyncNdisapiAdapter::read_packet` and `read_packets` keep waiting while the queue is empty and return other errors at once. A loop that retries on every error has to stop or pause instead.
-- `initialize_fast_io` and `add_secondary_fast_io` are `unsafe` and take a raw pointer, because the driver uses the section until the `Ndisapi` instance is dropped.
+- `initialize_fast_io` and `add_secondary_fast_io` are `unsafe` and take a raw pointer, because the driver uses the section until the `Ndisapi` instance is dropped. The section must be aligned to four bytes, which `FastIoSection` does not guarantee because it is packed; other pointers fail with `ERROR_INVALID_PARAMETER`.
 - Requests that announce more packets or filters than they contain fail with `ERROR_INVALID_PARAMETER`, and so do empty `EthMRequest` and `EthMRequestMut` batches.
+- `add_ndp_entry_ipv4` and `add_ndp_entry_ipv6` return `None` when an entry for the address already exists, instead of reporting it as added.
 - Drivers since 3.8.2 report specific error codes where earlier ones returned `ERROR_INVALID_PARAMETER` for every failure. For example, reading from an empty queue now yields `ERROR_GEN_FAILURE`.
 
 ## Usage

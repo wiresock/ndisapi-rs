@@ -864,13 +864,12 @@ impl<const N: usize> StaticFilterTable<N> {
     }
 
     /// Checks that a table filled by the driver, which wrote `bytes_returned` bytes, contains all the
-    /// rows that `table_size` announces.
+    /// rows that `table_size` announces and does not exceed the table.
     pub(crate) fn is_reply_valid(&self, bytes_returned: usize) -> bool {
-        bytes_returned
-            .checked_sub(offset_of!(Self, static_filters))
-            .is_some_and(|bytes| {
-                self.table_size as usize <= (bytes / size_of::<StaticFilter>()).min(N)
-            })
+        bytes_returned <= size_of::<Self>()
+            && bytes_returned
+                .checked_sub(offset_of!(Self, static_filters))
+                .is_some_and(|bytes| self.table_size as usize <= bytes / size_of::<StaticFilter>())
     }
 }
 
@@ -976,6 +975,9 @@ mod tests {
         assert!(!table.is_reply_valid(8 + 2 * 232 - 1));
         // The shorter rows of drivers older than 3.7.1.
         assert!(!table.is_reply_valid(8 + 2 * 184));
+        // A reply may fill the table, but not exceed it.
+        assert!(table.is_reply_valid(8 + 3 * 232));
+        assert!(!table.is_reply_valid(8 + 3 * 232 + 1));
 
         table.table_size = 4;
         assert!(!table.is_reply_valid(8 + 4 * 232));
