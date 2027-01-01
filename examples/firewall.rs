@@ -11,8 +11,8 @@
 //! - Switching adapters to tunnel mode, in which the driver applies the rules. In this mode, packets
 //!   that match no rule wait for a program to read them, so the example keeps a pass-all rule for each
 //!   adapter behind the other rules. An adapter that is already in tunnel mode is left as it is,
-//!   because another program probably reads its packets. An adapter that appears later is switched
-//!   when a rule that covers it is added
+//!   because another program probably reads its packets. An adapter that reconnects or appears later
+//!   is not filtered until the next command other than `help`, `del` and `cache`
 //! - Toggling the kernel packet filter cache (`enable_packet_filter_cache`, `disable_packet_filter_cache`)
 //! - Safe cleanup on normal exit, Ctrl+C, closing of the console window or a panic: assumes
 //!   exclusive use of the driver's global static filter table during the session, refuses to
@@ -40,6 +40,7 @@ use ndisapi::{
     IP_SUBNET_V6_TYPE, TCPUDP,
 };
 use prettytable::{row, Table};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -107,6 +108,8 @@ struct SessionState {
     /// Each of these adapters has a pass-all rule behind the other rules of this session.
     filtered: Vec<FilteredAdapter>,
     pass_all_rules_created: u32,
+    /// Indices of the adapters to filter whenever they are present. Zero stands for all adapters.
+    scope: BTreeSet<usize>,
 }
 
 impl SessionState {
@@ -120,6 +123,7 @@ impl SessionState {
             shutting_down: false,
             filtered: Vec::new(),
             pass_all_rules_created: 0,
+            scope: BTreeSet::new(),
         }
     }
 
@@ -325,6 +329,49 @@ fn forget_removed_adapters(
         keep
     });
     result
+}
+
+/// What [`update_filtering`] has done.
+#[derive(Debug, Default, PartialEq)]
+struct FilteringUpdate {
+    /// Adapters that are filtered now, but were not before.
+    started: Vec<u64>,
+    /// Whether adapters that are gone were filtered, so that their pass-all rules are gone too.
+    removed: bool,
+    errors: Vec<String>,
+}
+
+/// Adapts the filtering to the adapters that are present now: stops tracking the ones that are gone,
+/// and filters the ones in the session's scope that have reconnected or are new.
+fn update_filtering(
+    driver: &impl FilterDriver,
+    state: &mut SessionState,
+    adapters: &[KnownAdapter],
+) -> FilteringUpdate {
+    let mut update = FilteringUpdate::default();
+    let filtered_before = state.filtered.len();
+    if let Err(e) = forget_removed_adapters(driver, state, &covered_adapters(0, adapters)) {
+        update.errors.push(format!(
+            "Failed to remove the pass-all rule of a removed adapter: {e}"
+        ));
+    }
+    update.removed = state.filtered.len() < filtered_before;
+
+    for (i, adapter) in adapters.iter().enumerate() {
+        let handle = adapter.handle();
+        let in_scope = state.scope.contains(&0) || state.scope.contains(&(i + 1));
+        // The mode tells more than `state`: an adapter can reconnect with the same handle.
+        if !adapter.present || !in_scope || in_tunnel_mode(driver, handle) {
+            continue;
+        }
+        match start_filtering(driver, state, &[handle]) {
+            Ok(_) => update.started.push(handle),
+            Err(e) => update
+                .errors
+                .push(format!("Adapter #{} is not filtered: {e}", i + 1)),
+        }
+    }
+    update
 }
 
 /// Removes the pass-all rule of an adapter, unless another program has already done so.
@@ -988,7 +1035,7 @@ fn update_adapters(known: &mut Vec<KnownAdapter>, current: Vec<NetworkAdapterInf
     reconnected
 }
 
-/// Reads the adapter list again, and stops tracking filtered adapters that are gone.
+/// Reads the adapter list again, and adapts the filtering to it. This can change rule numbers.
 fn refresh_adapters(
     driver: &Ndisapi,
     session: &Mutex<SessionState>,
@@ -1007,7 +1054,7 @@ fn refresh_adapters(
     if guard.shutting_down {
         return;
     }
-    let result = forget_removed_adapters(driver, &mut guard, &covered_adapters(0, adapters));
+    let update = update_filtering(driver, &mut guard, adapters);
     drop(guard);
 
     for index in reconnected {
@@ -1015,8 +1062,19 @@ fn refresh_adapters(
             "Adapter #{index} has reconnected. Rules that name this adapter no longer apply to it; add them again."
         );
     }
-    if let Err(e) = result {
-        eprintln!("Failed to remove the pass-all rule of a removed adapter: {e}");
+    if !update.started.is_empty() {
+        println!(
+            "Filtering is now active on {}; it was off there, so no rule applied.",
+            format_adapters(&update.started, adapters)
+        );
+    }
+    if update.removed {
+        println!(
+            "The pass-all rule of an adapter that is gone has been removed, so rule numbers may have changed."
+        );
+    }
+    for e in update.errors {
+        eprintln!("{e}");
     }
 }
 
@@ -1517,7 +1575,11 @@ fn main() -> Result<()> {
     let default_handle = resolve_adapter_handle(default_index, &adapters)
         .expect("the index is valid and the list is new");
     let scope = covered_adapters(default_handle, &adapters);
-    let left_alone = start_filtering(&driver, &mut lock_session(session), &scope)?;
+    let left_alone = {
+        let mut guard = lock_session(session);
+        guard.scope.insert(default_index);
+        start_filtering(&driver, &mut guard, &scope)?
+    };
     if !left_alone.is_empty() {
         println!(
             "Note: already in tunnel mode, so another program probably reads the packets that match no rule: {}. The mode is left as it is.",
@@ -1575,8 +1637,12 @@ fn main() -> Result<()> {
             }
         };
 
-        // Adapters can come and go, and a rule cannot be added for one that is gone.
-        if !matches!(cmd, Command::Help | Command::Quit) {
+        // Adapters can come and go, and a rule cannot be added for one that is gone. `del` works on
+        // the table as it was listed, because a refresh can change the rule numbers.
+        if !matches!(
+            cmd,
+            Command::Help | Command::Quit | Command::Delete(_) | Command::Cache(_)
+        ) {
             refresh_adapters(&driver, session, &mut adapters);
         }
 
@@ -1602,12 +1668,15 @@ fn main() -> Result<()> {
                     break;
                 }
                 let already_filtered = guard.filtered.len();
-                // The rule may cover an adapter that is new or outside the default scope.
+                // The rule may cover an adapter outside the scope so far.
                 let res =
                     start_filtering(&driver, &mut guard, &covered_adapters(handle, &adapters))
                         .map_err(|e| format!("cannot switch the adapter to tunnel mode: {e}"))
                         .and_then(|_| add_rule(&driver, &guard, &filter, rule.append_back));
-                guard.modified |= res.is_ok();
+                if res.is_ok() {
+                    guard.modified = true;
+                    guard.scope.insert(index);
+                }
                 let started: Vec<u64> = guard.filtered[already_filtered..]
                     .iter()
                     .map(|adapter| adapter.handle)
@@ -1957,6 +2026,45 @@ mod tests {
         forget_removed_adapters(&driver, &mut state, &[3]).unwrap();
         assert_eq!(state.filtered.len(), 2);
         assert_eq!(driver.table(), [row(0, "80"), row(2, "*"), row(3, "*")]);
+    }
+
+    #[test]
+    fn reconnected_and_new_adapters_are_filtered_again() {
+        let none = FilterFlags::empty();
+        let driver = FakeDriver::new(&[(1, none), (2, none), (3, none)]);
+        let mut known = Vec::new();
+        let first = vec![adapter("a", 1), adapter("b", 2), adapter("c", 3)];
+        update_adapters(&mut known, first);
+        let mut state = SessionState::new(false, false, false);
+        state.scope.insert(1);
+        start_filtering(&driver, &mut state, &[1]).unwrap();
+        assert_eq!(
+            update_filtering(&driver, &mut state, &known),
+            FilteringUpdate::default()
+        );
+
+        // "a" reconnects with the same handle, which resets its mode.
+        driver.modes.borrow_mut().insert(1, none);
+        let update = update_filtering(&driver, &mut state, &known);
+        assert_eq!((update.started, update.removed), (vec![1], false));
+        assert_eq!(driver.table(), [row(1, "*")]);
+
+        // "a" reconnects with a new handle. "b" and "c" are outside the scope.
+        driver.modes.borrow_mut().remove(&1);
+        driver.modes.borrow_mut().insert(4, none);
+        let second = vec![adapter("a", 4), adapter("b", 2), adapter("c", 3)];
+        update_adapters(&mut known, second);
+        let update = update_filtering(&driver, &mut state, &known);
+        assert_eq!((update.started, update.removed), (vec![4], true));
+        assert_eq!(driver.table(), [row(4, "*")]);
+        assert_eq!(driver.modes(), [none, none, TUNNEL]);
+
+        // With all adapters in the scope, one that cannot be filtered does not stop the others.
+        state.scope.insert(0);
+        driver.modes.borrow_mut().remove(&2);
+        let update = update_filtering(&driver, &mut state, &known);
+        assert_eq!((update.started, update.errors.len()), (vec![3], 1));
+        assert_eq!(driver.modes(), [TUNNEL, TUNNEL]);
     }
 
     #[test]
