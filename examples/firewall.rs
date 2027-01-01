@@ -40,7 +40,7 @@ use ndisapi::{
     IP_SUBNET_V6_TYPE, TCPUDP,
 };
 use prettytable::{row, Table};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -110,6 +110,8 @@ struct SessionState {
     pass_all_rules_created: u32,
     /// Indices of the adapters to filter whenever they are present. Zero stands for all adapters.
     scope: BTreeSet<usize>,
+    /// Why adapters are not filtered. Each failure is reported once, and not again for every command.
+    failures: BTreeMap<u64, String>,
 }
 
 impl SessionState {
@@ -124,6 +126,7 @@ impl SessionState {
             filtered: Vec::new(),
             pass_all_rules_created: 0,
             scope: BTreeSet::new(),
+            failures: BTreeMap::new(),
         }
     }
 
@@ -240,36 +243,100 @@ fn in_tunnel_mode(driver: &impl FilterDriver, adapter: u64) -> bool {
         .is_ok_and(|mode| mode.intersects(FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL))
 }
 
+/// What [`start_filtering`] and [`update_filtering`] have done.
+#[derive(Debug, Default, PartialEq)]
+struct FilteringUpdate {
+    /// Adapters that have been switched to tunnel mode.
+    started: Vec<u64>,
+    /// Adapters that another program had switched to tunnel mode. They are left as they are.
+    left_alone: Vec<u64>,
+    /// Filtered adapters whose pass-all rule was missing. It has been added again.
+    restored: Vec<u64>,
+    /// The number of adapters that cannot be filtered.
+    failed: usize,
+    /// The failures that have not been reported before.
+    new_failures: Vec<(u64, String)>,
+    /// Whether pass-all rules of adapters that are no longer filtered have been removed.
+    removed: bool,
+    removal_error: Option<String>,
+}
+
 /// Switches `adapters` to tunnel mode, in which the driver applies the rules, and remembers their
-/// previous modes in `state`.
+/// previous modes in `state`. An adapter that fails does not stop the others.
 ///
-/// Returns the adapters that were already in tunnel mode and are left as they are. After an error,
-/// `state` covers everything that has to be undone.
+/// `state` covers everything that has to be undone, also after failures.
 fn start_filtering(
     driver: &impl FilterDriver,
     state: &mut SessionState,
     adapters: &[u64],
-) -> Result<Vec<u64>> {
-    let mut left_alone = Vec::new();
+) -> FilteringUpdate {
+    let mut update = FilteringUpdate::default();
     for &handle in adapters {
-        if !state.filtered.iter().any(|a| a.handle == handle) {
-            let previous_mode = driver.mode(handle)?;
-            if previous_mode.intersects(FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL) {
-                left_alone.push(handle);
-                continue;
+        match filter_adapter(driver, state, handle, &mut update) {
+            Ok(()) => {
+                state.failures.remove(&handle);
             }
-            // The pass-all rule has to be there first, or unmatched packets would get stuck.
+            Err(e) => {
+                update.failed += 1;
+                if state.failures.insert(handle, e.clone()).as_ref() != Some(&e) {
+                    update.new_failures.push((handle, e));
+                }
+            }
+        }
+    }
+    update
+}
+
+/// Makes sure that an adapter is in tunnel mode and has its pass-all rule.
+fn filter_adapter(
+    driver: &impl FilterDriver,
+    state: &mut SessionState,
+    handle: u64,
+    update: &mut FilteringUpdate,
+) -> std::result::Result<(), String> {
+    let mode = driver.mode(handle).map_err(|e| e.to_string())?;
+    let in_tunnel_mode = mode.intersects(FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL);
+
+    // The pass-all rule has to be there before the mode changes, or unmatched packets would get stuck.
+    match state.filtered.iter().position(|a| a.handle == handle) {
+        None if in_tunnel_mode => {
+            update.left_alone.push(handle);
+            return Ok(());
+        }
+        None => {
             let pass_all_id = state.next_pass_all_id();
-            driver.add_back(&pass_all_rule(handle, pass_all_id))?;
+            driver
+                .add_back(&pass_all_rule(handle, pass_all_id))
+                .map_err(|e| e.to_string())?;
             state.filtered.push(FilteredAdapter {
                 handle,
-                previous_mode,
+                previous_mode: mode,
                 pass_all_id,
             });
         }
-        driver.set_mode(handle, FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL)?;
+        Some(i) => {
+            // Another program can have cleared the table or changed the mode, and an adapter that
+            // reconnects with the same handle has its default mode.
+            let id = state.filtered[i].pass_all_id;
+            if !driver.rules()?.iter().any(|rule| has_id(rule, id)) {
+                driver
+                    .add_back(&pass_all_rule(handle, id))
+                    .map_err(|e| e.to_string())?;
+                update.restored.push(handle);
+            }
+            if !in_tunnel_mode {
+                state.filtered[i].previous_mode = mode;
+            }
+        }
     }
-    Ok(left_alone)
+
+    if !in_tunnel_mode {
+        driver
+            .set_mode(handle, FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL)
+            .map_err(|e| e.to_string())?;
+        update.started.push(handle);
+    }
+    Ok(())
 }
 
 /// Restores the previous mode of all filtered adapters, and then removes their pass-all rules, or all
@@ -309,16 +376,16 @@ fn stop_filtering(
     (errors, result)
 }
 
-/// Stops tracking the filtered adapters that are not among the `present` ones, and removes their
+/// Stops tracking the filtered adapters that are not among the `wanted` ones, and removes their
 /// pass-all rules. An adapter that is still in tunnel mode keeps its rule.
-fn forget_removed_adapters(
+fn forget_adapters(
     driver: &impl FilterDriver,
     state: &mut SessionState,
-    present: &[u64],
+    wanted: &[u64],
 ) -> std::result::Result<(), String> {
     let mut result = Ok(());
     state.filtered.retain(|adapter| {
-        if present.contains(&adapter.handle) || in_tunnel_mode(driver, adapter.handle) {
+        if wanted.contains(&adapter.handle) || in_tunnel_mode(driver, adapter.handle) {
             return true;
         }
         let removed = remove_pass_all_rule(driver, adapter);
@@ -331,16 +398,6 @@ fn forget_removed_adapters(
     result
 }
 
-/// What [`update_filtering`] has done.
-#[derive(Debug, Default, PartialEq)]
-struct FilteringUpdate {
-    /// Adapters that are filtered now, but were not before.
-    started: Vec<u64>,
-    /// Whether adapters that are gone were filtered, so that their pass-all rules are gone too.
-    removed: bool,
-    errors: Vec<String>,
-}
-
 /// Adapts the filtering to the adapters that are present now: stops tracking the ones that are gone,
 /// and filters the ones in the session's scope that have reconnected or are new.
 fn update_filtering(
@@ -348,30 +405,31 @@ fn update_filtering(
     state: &mut SessionState,
     adapters: &[KnownAdapter],
 ) -> FilteringUpdate {
-    let mut update = FilteringUpdate::default();
-    let filtered_before = state.filtered.len();
-    if let Err(e) = forget_removed_adapters(driver, state, &covered_adapters(0, adapters)) {
-        update.errors.push(format!(
-            "Failed to remove the pass-all rule of a removed adapter: {e}"
-        ));
-    }
-    update.removed = state.filtered.len() < filtered_before;
+    let mut wanted: Vec<u64> = adapters
+        .iter()
+        .enumerate()
+        .filter(|(i, adapter)| {
+            adapter.present && (state.scope.contains(&0) || state.scope.contains(&(i + 1)))
+        })
+        .map(|(_, adapter)| adapter.handle)
+        .collect();
+    state.failures.retain(|handle, _| wanted.contains(handle));
 
-    for (i, adapter) in adapters.iter().enumerate() {
-        let handle = adapter.handle();
-        let in_scope = state.scope.contains(&0) || state.scope.contains(&(i + 1));
-        // The mode tells more than `state`: an adapter can reconnect with the same handle.
-        if !adapter.present || !in_scope || in_tunnel_mode(driver, handle) {
-            continue;
-        }
-        match start_filtering(driver, state, &[handle]) {
-            Ok(_) => update.started.push(handle),
-            Err(e) => update
-                .errors
-                .push(format!("Adapter #{} is not filtered: {e}", i + 1)),
+    let filtered_before = state.filtered.len();
+    let removal_error = forget_adapters(driver, state, &wanted).err();
+    let removed = state.filtered.len() < filtered_before;
+
+    // Adapters that are still in tunnel mode for another reason need their pass-all rule too.
+    for adapter in &state.filtered {
+        if !wanted.contains(&adapter.handle) && in_tunnel_mode(driver, adapter.handle) {
+            wanted.push(adapter.handle);
         }
     }
-    update
+    FilteringUpdate {
+        removed,
+        removal_error,
+        ..start_filtering(driver, state, &wanted)
+    }
 }
 
 /// Removes the pass-all rule of an adapter, unless another program has already done so.
@@ -998,41 +1056,64 @@ fn format_proto(proto: u8, ipv6: bool) -> String {
 struct KnownAdapter {
     info: NetworkAdapterInfo,
     present: bool,
+    /// The current or last handle. Zero if another adapter has the last handle now.
+    handle: u64,
 }
 
-impl KnownAdapter {
-    fn handle(&self) -> u64 {
-        self.info.get_handle().0 as usize as u64
-    }
+/// What [`update_adapters`] has found. Adapters are given by their index.
+#[derive(Debug, Default, PartialEq)]
+struct AdapterChanges {
+    /// Adapters that have a new handle.
+    reconnected: Vec<usize>,
+    /// Adapters that have a handle which belonged to another adapter before, and that adapter.
+    reused: Vec<(usize, usize)>,
 }
 
 /// Updates the known adapters with the ones that are present now.
 ///
 /// An adapter keeps its index for the whole session, even if it is removed or reconnects with a new
-/// handle, so that an index never comes to mean another adapter. Returns the indices of the adapters
-/// that have a new handle.
-fn update_adapters(known: &mut Vec<KnownAdapter>, current: Vec<NetworkAdapterInfo>) -> Vec<usize> {
-    let mut reconnected = Vec::new();
+/// handle, so that an index never comes to mean another adapter.
+fn update_adapters(
+    known: &mut Vec<KnownAdapter>,
+    current: Vec<NetworkAdapterInfo>,
+) -> AdapterChanges {
+    let mut changes = AdapterChanges::default();
+    let previous: Vec<u64> = known.iter().map(|adapter| adapter.handle).collect();
     known.iter_mut().for_each(|adapter| adapter.present = false);
     for info in current {
+        let handle = info.get_handle().0 as usize as u64;
+        let same_name = known
+            .iter()
+            .position(|k| !k.present && k.info.get_name() == info.get_name());
         let adapter = KnownAdapter {
             info,
             present: true,
+            handle,
         };
-        let same_name = known
-            .iter()
-            .position(|k| !k.present && k.info.get_name() == adapter.info.get_name());
-        match same_name {
+        let i = match same_name {
             Some(i) => {
-                if known[i].handle() != adapter.handle() {
-                    reconnected.push(i + 1);
-                }
                 known[i] = adapter;
+                i
             }
-            None => known.push(adapter),
+            None => {
+                known.push(adapter);
+                known.len() - 1
+            }
+        };
+        if previous.get(i) == Some(&handle) {
+            continue;
+        }
+        if i < previous.len() {
+            changes.reconnected.push(i + 1);
+        }
+        if let Some(owner) = previous.iter().position(|&h| h == handle) {
+            changes.reused.push((i + 1, owner + 1));
+            if !known[owner].present {
+                known[owner].handle = 0;
+            }
         }
     }
-    reconnected
+    changes
 }
 
 /// Reads the adapter list again, and adapts the filtering to it. This can change rule numbers.
@@ -1048,7 +1129,7 @@ fn refresh_adapters(
             return;
         }
     };
-    let reconnected = update_adapters(adapters, current);
+    let changes = update_adapters(adapters, current);
 
     let mut guard = lock_session(session);
     if guard.shutting_down {
@@ -1057,24 +1138,49 @@ fn refresh_adapters(
     let update = update_filtering(driver, &mut guard, adapters);
     drop(guard);
 
-    for index in reconnected {
+    for index in changes.reconnected {
         println!(
             "Adapter #{index} has reconnected. Rules that name this adapter no longer apply to it; add them again."
         );
     }
+    for (index, owner) in changes.reused {
+        println!(
+            "Adapter #{index} has the handle that adapter #{owner} had before. Rules for #{owner} now apply to #{index}; check them with 'list'."
+        );
+    }
+    print_filtering_update(&update, adapters);
+}
+
+fn print_failures(update: &FilteringUpdate, adapters: &[KnownAdapter]) {
+    for (handle, e) in &update.new_failures {
+        eprintln!(
+            "Adapter {} cannot be filtered, so rules may not apply there: {e}",
+            format_adapter(*handle, adapters)
+        );
+    }
+}
+
+fn print_filtering_update(update: &FilteringUpdate, adapters: &[KnownAdapter]) {
     if !update.started.is_empty() {
         println!(
-            "Filtering is now active on {}; it was off there, so no rule applied.",
+            "Filtering is now active on {}. Until now, no rule applied there.",
             format_adapters(&update.started, adapters)
+        );
+    }
+    if !update.restored.is_empty() {
+        println!(
+            "The pass-all rule was missing and has been added again for {}. Another program has changed the filter table, so check your rules with 'list'.",
+            format_adapters(&update.restored, adapters)
         );
     }
     if update.removed {
         println!(
-            "The pass-all rule of an adapter that is gone has been removed, so rule numbers may have changed."
+            "The pass-all rule of an adapter that is no longer filtered has been removed, so rule numbers may have changed."
         );
     }
-    for e in update.errors {
-        eprintln!("{e}");
+    print_failures(update, adapters);
+    if let Some(e) = &update.removal_error {
+        eprintln!("Failed to remove the pass-all rule of a removed adapter: {e}");
     }
 }
 
@@ -1083,8 +1189,9 @@ fn format_adapter(handle: u64, adapters: &[KnownAdapter]) -> String {
         return "all".to_string();
     }
     for (i, adapter) in adapters.iter().enumerate() {
-        if adapter.handle() == handle {
-            return format!("#{}", i + 1);
+        if adapter.handle == handle {
+            let removed = if adapter.present { "" } else { " (removed)" };
+            return format!("#{}{removed}", i + 1);
         }
     }
     format!("0x{handle:x}")
@@ -1355,7 +1462,7 @@ fn resolve_adapter_handle(
         )
     })?;
     if adapter.present {
-        Ok(adapter.handle())
+        Ok(adapter.handle)
     } else {
         Err(format!("Adapter #{index} has been removed"))
     }
@@ -1367,7 +1474,7 @@ fn covered_adapters(handle: u64, adapters: &[KnownAdapter]) -> Vec<u64> {
         adapters
             .iter()
             .filter(|adapter| adapter.present)
-            .map(KnownAdapter::handle)
+            .map(|adapter| adapter.handle)
             .collect()
     } else {
         vec![handle]
@@ -1571,22 +1678,26 @@ fn main() -> Result<()> {
     // SAFETY: `console_ctrl_handler` has the required signature and lives as long as the process.
     unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) }?;
 
-    // If this fails, `cleanup` undoes the part that has been done.
     let default_handle = resolve_adapter_handle(default_index, &adapters)
         .expect("the index is valid and the list is new");
     let scope = covered_adapters(default_handle, &adapters);
-    let left_alone = {
+    let update = {
         let mut guard = lock_session(session);
         guard.scope.insert(default_index);
-        start_filtering(&driver, &mut guard, &scope)?
+        start_filtering(&driver, &mut guard, &scope)
     };
-    if !left_alone.is_empty() {
+    print_failures(&update, &adapters);
+    if update.failed > 0 && update.failed == scope.len() {
+        cleanup.finish();
+        std::process::exit(1);
+    }
+    if !update.left_alone.is_empty() {
         println!(
             "Note: already in tunnel mode, so another program probably reads the packets that match no rule: {}. The mode is left as it is.",
-            format_adapters(&left_alone, &adapters)
+            format_adapters(&update.left_alone, &adapters)
         );
     }
-    if left_alone.len() < scope.len() {
+    if !update.started.is_empty() {
         println!(
             "Filtering is active. Packets that match no rule pass; 'list' shows the pass-all rules for this behind the other rules."
         );
@@ -1667,28 +1778,24 @@ fn main() -> Result<()> {
                 if guard.shutting_down {
                     break;
                 }
-                let already_filtered = guard.filtered.len();
                 // The rule may cover an adapter outside the scope so far.
-                let res =
-                    start_filtering(&driver, &mut guard, &covered_adapters(handle, &adapters))
-                        .map_err(|e| format!("cannot switch the adapter to tunnel mode: {e}"))
-                        .and_then(|_| add_rule(&driver, &guard, &filter, rule.append_back));
+                let covered = covered_adapters(handle, &adapters);
+                let update = start_filtering(&driver, &mut guard, &covered);
+                // A rule is of no use if none of its adapters can be filtered.
+                let failure = covered.iter().find_map(|h| guard.failures.get(h));
+                let res = match failure {
+                    Some(e) if update.failed == covered.len() => {
+                        Err(format!("the adapter cannot be filtered: {e}"))
+                    }
+                    _ => add_rule(&driver, &guard, &filter, rule.append_back),
+                };
                 if res.is_ok() {
                     guard.modified = true;
                     guard.scope.insert(index);
                 }
-                let started: Vec<u64> = guard.filtered[already_filtered..]
-                    .iter()
-                    .map(|adapter| adapter.handle)
-                    .collect();
                 // Release the lock before printing: a blocked console must not hold up the cleanup.
                 drop(guard);
-                if !started.is_empty() {
-                    println!(
-                        "Filtering is now active on {}.",
-                        format_adapters(&started, &adapters)
-                    );
-                }
+                print_filtering_update(&update, &adapters);
                 match res {
                     Ok(()) => {
                         let pos = if rule.append_back { "back" } else { "front" };
@@ -1911,6 +2018,11 @@ mod tests {
         }
     }
 
+    fn start_all(driver: &FakeDriver, state: &mut SessionState, adapters: &[u64]) {
+        let update = start_filtering(driver, state, adapters);
+        assert_eq!((update.failed, update.left_alone), (0, vec![]));
+    }
+
     fn row(adapter: u64, port: &str) -> (u64, String) {
         (adapter, port.to_string())
     }
@@ -1919,13 +2031,13 @@ mod tests {
     fn pass_all_rules_stay_last() {
         let driver = FakeDriver::new(&[(1, FilterFlags::empty()), (2, FilterFlags::empty())]);
         let mut state = SessionState::new(false, false, false);
-        assert_eq!(start_filtering(&driver, &mut state, &[1]), Ok(vec![]));
+        start_all(&driver, &mut state, &[1]);
         assert_eq!(driver.modes(), [TUNNEL, FilterFlags::empty()]);
 
         add_rule(&driver, &state, &rule("block tcp --dport 80", 1), false).unwrap();
         add_rule(&driver, &state, &rule("block tcp --dport 81", 1), true).unwrap();
         // A rule for another adapter extends the filtering to it.
-        assert_eq!(start_filtering(&driver, &mut state, &[1, 2]), Ok(vec![]));
+        start_all(&driver, &mut state, &[1, 2]);
         assert_eq!(driver.modes(), [TUNNEL, TUNNEL]);
         add_rule(&driver, &state, &rule("block tcp --dport 82", 2), true).unwrap();
         // The user's own pass-all rule is an ordinary rule.
@@ -1960,10 +2072,10 @@ mod tests {
     fn pass_all_rules_are_found_in_front_of_foreign_rules() {
         let driver = FakeDriver::new(&[(1, FilterFlags::empty()), (2, FilterFlags::empty())]);
         let mut state = SessionState::new(true, true, false);
-        start_filtering(&driver, &mut state, &[1]).unwrap();
+        start_all(&driver, &mut state, &[1]);
         // Another program appends its own rule.
         driver.add_back(&rule("block tcp --dport 90", 1)).unwrap();
-        start_filtering(&driver, &mut state, &[2]).unwrap();
+        start_all(&driver, &mut state, &[2]);
 
         add_rule(&driver, &state, &rule("block tcp --dport 80", 1), true).unwrap();
         assert_eq!(
@@ -1981,16 +2093,95 @@ mod tests {
         NetworkAdapterInfo::new(name.to_string(), HANDLE(handle as *mut _), 0, [0; 6], 1500)
     }
 
+    fn changes(reconnected: &[usize], reused: &[(usize, usize)]) -> AdapterChanges {
+        AdapterChanges {
+            reconnected: reconnected.to_vec(),
+            reused: reused.to_vec(),
+        }
+    }
+
+    #[test]
+    fn reused_handles_are_reported() {
+        let mut known = Vec::new();
+        update_adapters(&mut known, vec![adapter("a", 1), adapter("b", 2)]);
+
+        // "c" gets the handle of "a", which is gone. This is reported once.
+        let second = || vec![adapter("c", 1), adapter("b", 2)];
+        assert_eq!(
+            update_adapters(&mut known, second()),
+            changes(&[], &[(3, 1)])
+        );
+        assert_eq!(format_adapter(1, &known), "#3");
+        assert_eq!(update_adapters(&mut known, second()), changes(&[], &[]));
+
+        // "a" takes its handle back.
+        let third = vec![adapter("a", 1), adapter("b", 2)];
+        assert_eq!(update_adapters(&mut known, third), changes(&[1], &[(1, 3)]));
+        assert_eq!(format_adapter(1, &known), "#1");
+
+        // Two adapters swap their handles.
+        let fourth = vec![adapter("a", 2), adapter("b", 1)];
+        assert_eq!(
+            update_adapters(&mut known, fourth),
+            changes(&[1, 2], &[(1, 2), (2, 1)])
+        );
+        assert_eq!(covered_adapters(0, &known), [2, 1]);
+    }
+
+    #[test]
+    fn reused_handles_do_not_extend_the_scope() {
+        let none = FilterFlags::empty();
+        let driver = FakeDriver::new(&[(1, none)]);
+        let mut known = Vec::new();
+        update_adapters(&mut known, vec![adapter("a", 1)]);
+        let mut state = SessionState::new(false, false, false);
+        state.scope.insert(1);
+        start_all(&driver, &mut state, &[1]);
+
+        // The new adapter "b" gets the handle of "a", and is not in tunnel mode.
+        driver.modes.borrow_mut().insert(1, none);
+        update_adapters(&mut known, vec![adapter("b", 1)]);
+        let update = update_filtering(&driver, &mut state, &known);
+        assert_eq!((update.started, update.removed), (vec![], true));
+        assert_eq!(driver.modes(), [none]);
+        assert_eq!(driver.table(), []);
+    }
+
+    #[test]
+    fn missing_pass_all_rule_is_added_again() {
+        let listen = FilterFlags::MSTCP_FLAG_SENT_RECEIVE_LISTEN;
+        let driver = FakeDriver::new(&[(1, FilterFlags::empty())]);
+        let mut known = Vec::new();
+        update_adapters(&mut known, vec![adapter("a", 1)]);
+        let mut state = SessionState::new(false, false, false);
+        state.scope.insert(1);
+        start_all(&driver, &mut state, &[1]);
+
+        // Another program clears the table, with and without a change of the mode. `FakeDriver`
+        // checks that the rule is there before the mode changes.
+        for (mode, started) in [(listen, vec![1]), (TUNNEL, vec![])] {
+            driver.rules.borrow_mut().clear();
+            driver.modes.borrow_mut().insert(1, mode);
+            let update = update_filtering(&driver, &mut state, &known);
+            assert_eq!((update.started, update.restored), (started, vec![1]));
+            assert_eq!(driver.modes(), [TUNNEL]);
+            assert_eq!(driver.table(), [row(1, "*")]);
+        }
+        assert_eq!(stop_filtering(&driver, &mut state), (vec![], Ok(())));
+        assert_eq!(driver.modes(), [listen]);
+        assert_eq!(driver.table(), []);
+    }
+
     #[test]
     fn adapters_keep_their_index() {
         let mut known = Vec::new();
         let first = vec![adapter("a", 1), adapter("b", 2), adapter("c", 3)];
-        assert_eq!(update_adapters(&mut known, first), []);
+        assert_eq!(update_adapters(&mut known, first), changes(&[], &[]));
         assert_eq!(covered_adapters(0, &known), [1, 2, 3]);
 
         // "a" is gone, "b" has a new handle, and "d" is new.
         let second = vec![adapter("d", 5), adapter("c", 3), adapter("b", 4)];
-        assert_eq!(update_adapters(&mut known, second), [2]);
+        assert_eq!(update_adapters(&mut known, second), changes(&[2], &[]));
         assert_eq!(covered_adapters(0, &known), [4, 3, 5]);
         assert!(resolve_adapter_handle(1, &known).is_err());
         assert_eq!(resolve_adapter_handle(2, &known), Ok(4));
@@ -1999,10 +2190,12 @@ mod tests {
         assert!(resolve_adapter_handle(5, &known).is_err());
         assert_eq!(resolve_adapter_handle(0, &known), Ok(0));
         assert_eq!(format_adapter(4, &known), "#2");
+        assert_eq!(format_adapter(2, &known), "0x2");
+        assert_eq!(format_adapter(1, &known), "#1 (removed)");
 
         // "a" returns with the same handle.
         let third = vec![adapter("a", 1)];
-        assert_eq!(update_adapters(&mut known, third), []);
+        assert_eq!(update_adapters(&mut known, third), changes(&[], &[]));
         assert_eq!(covered_adapters(0, &known), [1]);
     }
 
@@ -2010,20 +2203,20 @@ mod tests {
     fn removed_adapters_do_not_block_new_rules() {
         let driver = FakeDriver::new(&[(1, FilterFlags::empty()), (2, FilterFlags::empty())]);
         let mut state = SessionState::new(false, false, false);
-        start_filtering(&driver, &mut state, &[1, 2]).unwrap();
+        start_all(&driver, &mut state, &[1, 2]);
 
         // The first adapter reconnects with another handle.
         driver.modes.borrow_mut().remove(&1);
         driver.modes.borrow_mut().insert(3, FilterFlags::empty());
-        forget_removed_adapters(&driver, &mut state, &[2, 3]).unwrap();
+        forget_adapters(&driver, &mut state, &[2, 3]).unwrap();
         assert_eq!(driver.table(), [row(2, "*")]);
-        assert_eq!(start_filtering(&driver, &mut state, &[2, 3]), Ok(vec![]));
+        start_all(&driver, &mut state, &[2, 3]);
         assert_eq!(driver.modes(), [TUNNEL, TUNNEL]);
         add_rule(&driver, &state, &rule("block tcp --dport 80", 0), true).unwrap();
         assert_eq!(driver.table(), [row(0, "80"), row(2, "*"), row(3, "*")]);
 
         // An adapter that is missing from the list, but still in tunnel mode, keeps its rule.
-        forget_removed_adapters(&driver, &mut state, &[3]).unwrap();
+        forget_adapters(&driver, &mut state, &[3]).unwrap();
         assert_eq!(state.filtered.len(), 2);
         assert_eq!(driver.table(), [row(0, "80"), row(2, "*"), row(3, "*")]);
     }
@@ -2037,7 +2230,7 @@ mod tests {
         update_adapters(&mut known, first);
         let mut state = SessionState::new(false, false, false);
         state.scope.insert(1);
-        start_filtering(&driver, &mut state, &[1]).unwrap();
+        start_all(&driver, &mut state, &[1]);
         assert_eq!(
             update_filtering(&driver, &mut state, &known),
             FilteringUpdate::default()
@@ -2063,8 +2256,13 @@ mod tests {
         state.scope.insert(0);
         driver.modes.borrow_mut().remove(&2);
         let update = update_filtering(&driver, &mut state, &known);
-        assert_eq!((update.started, update.errors.len()), (vec![3], 1));
+        assert_eq!((update.started, update.failed), (vec![3], 1));
+        assert_eq!(update.new_failures.len(), 1);
         assert_eq!(driver.modes(), [TUNNEL, TUNNEL]);
+
+        // The failure is reported only once.
+        let update = update_filtering(&driver, &mut state, &known);
+        assert_eq!((update.failed, update.new_failures), (1, vec![]));
     }
 
     #[test]
@@ -2079,7 +2277,7 @@ mod tests {
         ] {
             let driver = FakeDriver::new(&[(1, listen), (2, FilterFlags::empty())]);
             let mut state = SessionState::new(existing, allow, keep);
-            start_filtering(&driver, &mut state, &[1, 2]).unwrap();
+            start_all(&driver, &mut state, &[1, 2]);
             add_rule(&driver, &state, &rule("block udp --dport 53", 0), false).unwrap();
             state.modified = modified;
 
@@ -2097,7 +2295,7 @@ mod tests {
             let driver = FakeDriver::new(&[(1, FilterFlags::empty()), (2, FilterFlags::empty())]);
             let mut state = SessionState::new(false, false, false);
             driver.changes_left.set(Some(changes));
-            assert!(start_filtering(&driver, &mut state, &[1, 2]).is_err());
+            assert!(start_filtering(&driver, &mut state, &[1, 2]).failed > 0);
 
             driver.changes_left.set(None);
             assert_eq!(stop_filtering(&driver, &mut state), (vec![], Ok(())));
@@ -2110,7 +2308,8 @@ mod tests {
     fn adapter_of_another_program_is_left_alone() {
         let driver = FakeDriver::new(&[(1, TUNNEL), (2, FilterFlags::empty())]);
         let mut state = SessionState::new(false, false, false);
-        assert_eq!(start_filtering(&driver, &mut state, &[1, 2]), Ok(vec![1]));
+        let update = start_filtering(&driver, &mut state, &[1, 2]);
+        assert_eq!((update.left_alone, update.started), (vec![1], vec![2]));
         assert_eq!(driver.table(), [row(2, "*")]);
         assert_eq!(stop_filtering(&driver, &mut state), (vec![], Ok(())));
         assert_eq!(driver.modes(), [TUNNEL, FilterFlags::empty()]);
@@ -2121,7 +2320,7 @@ mod tests {
     fn adapter_that_cannot_be_restored_keeps_its_pass_all_rule() {
         let driver = FakeDriver::new(&[(1, FilterFlags::empty()), (2, FilterFlags::empty())]);
         let mut state = SessionState::new(false, false, false);
-        start_filtering(&driver, &mut state, &[1, 2]).unwrap();
+        start_all(&driver, &mut state, &[1, 2]);
         state.modified = true;
 
         // The first adapter has been removed, and no change succeeds for the second one.
