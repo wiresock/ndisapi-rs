@@ -518,8 +518,10 @@ mod tests {
         use crate::driver::*;
         const LINK: usize = size_of::<RasLinkInformation>();
         let api = pipe("ras");
-        // SAFETY: `RasLinks` holds only integers. It is too large for the stack.
-        let mut links: Box<RasLinks> = unsafe { Box::new_zeroed().assume_init() };
+        // `RasLinks` is too large for the stack.
+        let mut buffer = vec![0u8; size_of::<RasLinks>()];
+        // SAFETY: the buffer has the right size, and `RasLinks` is packed and holds only integers.
+        let links = unsafe { &mut *buffer.as_mut_ptr().cast::<RasLinks>() };
 
         for (count, bytes_returned, valid) in [
             (0, 4, true),
@@ -532,7 +534,7 @@ mod tests {
             (RAS_LINKS_MAX as u32 + 1, size_of::<RasLinks>(), false),
         ] {
             let result = with_reply(bytes_of(&count), bytes_returned, || {
-                api.get_ras_links(HANDLE::default(), &mut links)
+                api.get_ras_links(HANDLE::default(), links)
             });
             assert_eq!(
                 result.is_ok(),
