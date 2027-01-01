@@ -1,12 +1,13 @@
 use crate::IphlpNetworkAdapterInfo;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use windows::Win32::NetworkManagement::IpHelper::{CreateIpNetEntry2, DeleteIpNetEntry2};
+use windows::Win32::NetworkManagement::IpHelper::DeleteIpNetEntry2;
 use windows::Win32::Networking::WinSock::NlnsPermanent;
 use windows::Win32::{
     NetworkManagement::IpHelper::MIB_IPNET_ROW2,
     Networking::WinSock::{AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0},
 };
 
+use super::create::CreateIpNetEntry2;
 use super::util::{set_is_router, set_is_unreachable, set_physical_address};
 
 impl IphlpNetworkAdapterInfo {

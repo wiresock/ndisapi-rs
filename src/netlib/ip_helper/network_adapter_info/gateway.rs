@@ -1,9 +1,8 @@
+use super::create::{CreateIpForwardEntry2, InitializeIpForwardEntry};
 use crate::IphlpNetworkAdapterInfo;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows::Win32::{
-    NetworkManagement::IpHelper::{
-        CreateIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
-    },
+    NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
     Networking::WinSock::{
         NlroManual, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, MIB_IPPROTO_NT_STATIC,
     },

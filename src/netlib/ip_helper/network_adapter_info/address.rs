@@ -1,3 +1,4 @@
+use super::create::{CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry};
 use super::util::table_rows;
 use crate::IfLuid;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -6,10 +7,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::{
-    NetworkManagement::IpHelper::{
-        CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry, InitializeUnicastIpAddressEntry,
-        MIB_UNICASTIPADDRESS_ROW,
-    },
+    NetworkManagement::IpHelper::{DeleteUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW},
     Networking::WinSock::{
         IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, AF_INET6,
         IN6_ADDR, IN6_ADDR_0,

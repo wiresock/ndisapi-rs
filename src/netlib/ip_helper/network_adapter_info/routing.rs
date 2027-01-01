@@ -1,3 +1,4 @@
+use super::create::{CreateIpForwardEntry2, InitializeIpForwardEntry};
 use super::util::table_rows;
 use crate::{IfLuid, IphlpNetworkAdapterInfo};
 use ipnetwork::IpNetwork;
@@ -7,9 +8,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::{
-    NetworkManagement::IpHelper::{
-        CreateIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
-    },
+    NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
     Networking::WinSock::{
         NlroManual, AF_INET, AF_INET6, IN6_ADDR, IN_ADDR, MIB_IPPROTO_NT_STATIC,
     },
