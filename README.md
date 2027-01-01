@@ -88,7 +88,7 @@ Run any example from the repository root with `cargo run --example <name>`:
 - `async-packthru` — Asynchronous batched packet pass-through with live statistics table.
 - `unsorted-packthru` — Unsorted multi-adapter packet pass-through.
 - `filter` — Preconfigured static kernel filter scenarios (DNS, HTTP, ICMP, ARP, host blocking).
-- `firewall` — Interactive console firewall built on the kernel static filter API (requires WinpkFilter 3.7.1+; dynamic `block`/`allow` rules for IPv4/IPv6 CIDR and port ranges, live per-rule hit counters, filter cache control, and safe cleanup on exit).
+- `firewall` — Interactive console firewall built on the kernel static filter API (requires WinpkFilter 3.7.1+; switches the adapters to tunnel mode while it runs, dynamic `block`/`allow` rules for IPv4/IPv6 CIDR and port ranges, live per-rule hit counters, filter cache control, and safe cleanup on exit).
 
 ### Interactive Firewall Example
 
