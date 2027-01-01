@@ -80,6 +80,7 @@ mod tests {
             ERROR_ACCESS_DENIED, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR,
         },
         NetworkManagement::Ndis::{NDIS_MEDIUM, NDIS_PHYSICAL_MEDIUM},
+        Networking::WinSock::NlnsPermanent,
     };
 
     const IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -144,6 +145,24 @@ mod tests {
         {
             let expected = if position < 4 { 4 } else { 6 };
             assert_eq!(index, Some(expected), "{helper}");
+        }
+    }
+
+    #[test]
+    fn neighbor_entries_are_reachable_hosts() {
+        let adapter = adapter();
+        let rows = with_responses(&[ERROR_SUCCESS; 2], || {
+            [
+                adapter.add_ndp_entry_ipv4(IPV4, MAC),
+                adapter.add_ndp_entry_ipv6(IPV6, MAC),
+            ]
+        });
+        for row in rows.map(Option::unwrap) {
+            // Neither `IsRouter` nor `IsUnreachable` is set.
+            assert_eq!(unsafe { row.Anonymous.Flags }, 0);
+            assert_eq!(row.State, NlnsPermanent);
+            assert_eq!(row.PhysicalAddressLength, 6);
+            assert_eq!(row.PhysicalAddress[..6], MAC);
         }
     }
 

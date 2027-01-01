@@ -1091,6 +1091,17 @@ impl RasLinks {
     pub fn get_number_of_links(&self) -> usize {
         self.number_of_links as usize
     }
+
+    /// Checks that a structure filled by the driver, which wrote `bytes_returned` bytes, contains all
+    /// the links that it announces.
+    pub(crate) fn is_reply_valid(&self, bytes_returned: usize) -> bool {
+        bytes_returned <= size_of::<Self>()
+            && bytes_returned
+                .checked_sub(offset_of!(Self, ras_links))
+                .is_some_and(|bytes| {
+                    self.get_number_of_links() <= bytes / size_of::<RasLinkInformation>()
+                })
+    }
 }
 
 #[cfg(test)]

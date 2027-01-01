@@ -8,10 +8,12 @@ use windows::Win32::{
 };
 
 use super::create::CreateIpNetEntry2;
-use super::util::{set_is_router, set_is_unreachable, set_physical_address};
+use super::util::set_physical_address;
 
 impl IphlpNetworkAdapterInfo {
     /// Adds an IPv4 NDP entry for the network interface.
+    ///
+    /// The entry is permanent and is marked neither as a router nor as unreachable.
     ///
     /// # Arguments
     ///
@@ -46,10 +48,6 @@ impl IphlpNetworkAdapterInfo {
         net_row.InterfaceLuid = self.luid.into();
         set_physical_address(&mut net_row, hw_address);
         net_row.State = NlnsPermanent;
-        unsafe {
-            set_is_router(&mut net_row, true);
-            set_is_unreachable(&mut net_row, true);
-        }
 
         unsafe { CreateIpNetEntry2(&net_row) }
             .is_ok()
@@ -57,6 +55,8 @@ impl IphlpNetworkAdapterInfo {
     }
 
     /// Adds an IPv6 NDP entry for the network interface.
+    ///
+    /// The entry is permanent and is marked neither as a router nor as unreachable.
     ///
     /// # Arguments
     ///
@@ -92,10 +92,6 @@ impl IphlpNetworkAdapterInfo {
         net_row.InterfaceLuid = self.luid.into();
         set_physical_address(&mut net_row, hw_address);
         net_row.State = NlnsPermanent;
-        unsafe {
-            set_is_router(&mut net_row, true);
-            set_is_unreachable(&mut net_row, true);
-        }
 
         unsafe { CreateIpNetEntry2(&net_row) }
             .is_ok()

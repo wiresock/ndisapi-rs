@@ -6,13 +6,15 @@
 //! (NDISAPI) that provides high-level API for the Windows packet Filter on Windows.
 //!
 
+use std::mem::size_of;
+
 use windows::{
     core::Result,
     Win32::Foundation::{ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED},
 };
 
 use super::defs::Version;
-use super::io_control::{invalid_data, invalid_parameter};
+use super::io_control::{expect_bytes, invalid_data, invalid_parameter};
 use super::Ndisapi;
 use crate::driver::*;
 
@@ -121,7 +123,11 @@ impl Ndisapi {
         let mut size = 0u32;
 
         // SAFETY: every byte pattern is a valid `u32`.
-        unsafe { self.control_out(IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE, &mut size)? };
+        let bytes_returned =
+            unsafe { self.control_out(IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE, &mut size)? };
+        // Without this check, the initial value would pass for an empty table.
+        expect_bytes(bytes_returned, size_of::<u32>())?;
+
         Ok(size as usize)
     }
 

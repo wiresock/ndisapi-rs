@@ -6,7 +6,7 @@
 //! handling hardware packet filters, and managing events related to adapter list changes
 //! and WAN connections.
 
-use std::mem::{size_of, MaybeUninit};
+use std::mem::{offset_of, size_of, MaybeUninit};
 
 use windows::{core::Result, Win32::Foundation::HANDLE};
 
@@ -39,7 +39,10 @@ impl Ndisapi {
         };
 
         // SAFETY: every byte pattern is a valid `AdapterMode`.
-        unsafe { self.control_inout(IOCTL_NDISRD_GET_ADAPTER_MODE, &mut adapter_mode)? };
+        let bytes_returned =
+            unsafe { self.control_inout(IOCTL_NDISRD_GET_ADAPTER_MODE, &mut adapter_mode)? };
+        expect_bytes(bytes_returned, size_of::<AdapterMode>())?;
+
         Ok(adapter_mode.flags)
     }
 
@@ -62,6 +65,8 @@ impl Ndisapi {
 
         // SAFETY: `T` is `u32`, a plain-old-data type for which every byte pattern is valid.
         unsafe { self.ndis_get_request::<_>(&mut oid)? };
+        // A shorter reply is valid for the request in general, but leaves the filter incomplete.
+        expect_bytes(oid.length as usize, size_of::<u32>())?;
 
         Ok(oid.data)
     }
@@ -84,10 +89,14 @@ impl Ndisapi {
     ///   or an error if it failed.
     pub fn get_ras_links(&self, adapter_handle: HANDLE, ras_links: &mut RasLinks) -> Result<()> {
         // SAFETY: every byte pattern is a valid `RasLinks`.
-        unsafe {
-            self.control_in_out(IOCTL_NDISRD_GET_RAS_LINKS, &adapter_handle, ras_links)?;
+        let bytes_returned =
+            unsafe { self.control_in_out(IOCTL_NDISRD_GET_RAS_LINKS, &adapter_handle, ras_links)? };
+
+        if ras_links.is_reply_valid(bytes_returned) {
+            Ok(())
+        } else {
+            Err(invalid_data())
         }
-        Ok(())
     }
 
     /// This method retrieves information about network interfaces that available to NDIS filter driver.
@@ -99,18 +108,26 @@ impl Ndisapi {
     /// * `Result<Vec<NetworkAdapterInfo>>` - A Result containing a vector of NetworkAdapterInfo
     ///   structs representing the available network interfaces if the query was successful,
     ///   or an error if it failed.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_INVALID_DATA` if the reply is incomplete, announces more adapters than the list
+    /// can hold, or contains a null adapter handle, which a static filter would apply to all adapters.
     pub fn get_tcpip_bound_adapters_info(&self) -> Result<Vec<NetworkAdapterInfo>> {
-        // SAFETY: `TcpAdapterList` holds only integers and handles, for which zero is valid. Zeroing
-        // also keeps the parts that a short reply leaves out well defined.
+        // SAFETY: `TcpAdapterList` holds only integers and handles, for which zero is valid.
         let mut adapters: TcpAdapterList = unsafe { std::mem::zeroed() };
 
         // SAFETY: every byte pattern is a valid `TcpAdapterList`.
-        unsafe { self.control_inout(IOCTL_NDISRD_GET_TCPIP_INTERFACES, &mut adapters)? };
+        let bytes_returned =
+            unsafe { self.control_inout(IOCTL_NDISRD_GET_TCPIP_INTERFACES, &mut adapters)? };
+        expect_bytes(bytes_returned, size_of::<TcpAdapterList>())?;
 
-        // Clamp the driver-reported count to the static capacity of the list. A malformed
-        // or version-mismatched driver response could otherwise drive the loop past the
-        // bounds of the fixed-size arrays and panic.
-        let adapter_count = (adapters.adapter_count as usize).min(ADAPTER_LIST_SIZE);
+        let adapter_count = adapters.adapter_count as usize;
+        if adapter_count > ADAPTER_LIST_SIZE
+            || (0..adapter_count).any(|i| adapters.adapter_handle[i].0.is_null())
+        {
+            return Err(invalid_data());
+        }
 
         let mut result = Vec::with_capacity(adapter_count);
         for i in 0..adapter_count {
@@ -189,10 +206,14 @@ impl Ndisapi {
         let requested = oid_request.length;
 
         // SAFETY: the caller guarantees that every byte pattern is a valid `T`.
-        unsafe { self.control_inout_sized(IOCTL_NDISRD_NDIS_GET_REQUEST, oid_request, size)? };
+        let bytes_returned =
+            unsafe { self.control_inout_sized(IOCTL_NDISRD_NDIS_GET_REQUEST, oid_request, size)? };
 
-        // The reply can be shorter than requested, but not longer.
-        if oid_request.length > requested {
+        // The reply can be shorter than requested, but not longer, and it must contain all the data
+        // that it announces.
+        let length = oid_request.length;
+        let data_size = bytes_returned.checked_sub(offset_of!(PacketOidData<T>, data));
+        if length > requested || data_size.is_none_or(|size| size < length as usize) {
             return Err(invalid_data());
         }
         Ok(())
@@ -373,7 +394,10 @@ impl Ndisapi {
         let mut pool_size: u32 = 0;
 
         // SAFETY: every byte pattern is a valid `u32`.
-        unsafe { self.control_inout(IOCTL_NDISRD_QUERY_IB_POOL_SIZE, &mut pool_size)? };
+        let bytes_returned =
+            unsafe { self.control_inout(IOCTL_NDISRD_QUERY_IB_POOL_SIZE, &mut pool_size)? };
+        expect_bytes(bytes_returned, size_of::<u32>())?;
+
         Ok(pool_size)
     }
 }

@@ -84,6 +84,12 @@ unsafe fn device_io_control(
     output: *mut c_void,
     output_size: usize,
 ) -> Result<usize> {
+    // SAFETY: `output` is valid for writes of `output_size` bytes.
+    #[cfg(test)]
+    if let Some(bytes_returned) = unsafe { simulated::reply(output, output_size) } {
+        return Ok(bytes_returned);
+    }
+
     let input_size = u32::try_from(input_size).map_err(|_| invalid_parameter())?;
     let output_size = u32::try_from(output_size).map_err(|_| invalid_parameter())?;
 
@@ -257,8 +263,46 @@ impl Ndisapi {
     }
 }
 
+/// Driver replies for unit tests, which run without the driver.
+#[cfg(test)]
+mod simulated {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+
+    thread_local! {
+        /// The reply to the next request of this thread, if it is not to reach a device.
+        static REPLY: RefCell<Option<(Vec<u8>, usize)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `call`, whose only request succeeds with the first `bytes_returned` bytes of `reply`.
+    pub(super) fn with_reply<T>(
+        reply: &[u8],
+        bytes_returned: usize,
+        call: impl FnOnce() -> T,
+    ) -> T {
+        REPLY.set(Some((reply.to_vec(), bytes_returned)));
+        let result = call();
+        assert!(REPLY.take().is_none(), "no request was issued");
+        result
+    }
+
+    /// Writes the simulated reply, if there is one, and returns the number of bytes it reports.
+    ///
+    /// # Safety
+    ///
+    /// `output` must be valid for writes of `output_size` bytes.
+    pub(super) unsafe fn reply(output: *mut c_void, output_size: usize) -> Option<usize> {
+        let (reply, bytes_returned) = REPLY.take()?;
+        let written = reply.len().min(bytes_returned).min(output_size);
+        // SAFETY: both pointers are valid for `written` bytes, and the reply is a separate allocation.
+        unsafe { std::ptr::copy_nonoverlapping(reply.as_ptr(), output.cast(), written) };
+        Some(bytes_returned)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::simulated::with_reply;
     use super::*;
     use std::{
         mem::ManuallyDrop,
@@ -328,6 +372,173 @@ mod tests {
         assert_eq!(expect_bytes(4, 4), Ok(()));
         for size in [0, 3, 5] {
             assert_eq!(code(expect_bytes(size, 4)), ERROR_INVALID_DATA.to_hresult());
+        }
+    }
+
+    /// Returns the bytes of a plain value without padding.
+    fn bytes_of<T>(value: &T) -> &[u8] {
+        // SAFETY: the tests use it only for packed structures and integers, which have no padding.
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(value).cast(), size_of::<T>()) }
+    }
+
+    /// Checks that `query` accepts `reply` only if the driver returns all of it and nothing more.
+    fn assert_exact_reply<R, T: PartialEq + std::fmt::Debug>(
+        name: &str,
+        reply: &R,
+        expected: T,
+        query: impl Fn() -> Result<T>,
+    ) {
+        let bytes = bytes_of(reply);
+        let size = bytes.len();
+        assert_eq!(with_reply(bytes, size, &query), Ok(expected), "{name}");
+        for other in [0, 4, size - 1, size + 1] {
+            if other != size {
+                assert_eq!(
+                    code(with_reply(bytes, other, &query)),
+                    ERROR_INVALID_DATA.to_hresult(),
+                    "{name}, {other} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_size_replies_must_be_complete() {
+        use crate::driver::*;
+        let api = pipe("fixed");
+        let adapter = HANDLE(0x1000 as *mut c_void);
+
+        assert_exact_reply("filter table size", &3u32, 3, || {
+            api.get_packet_filter_table_size()
+        });
+        assert_exact_reply("queue size", &5u32, 5, || {
+            api.get_adapter_packet_queue_size(adapter)
+        });
+        assert_exact_reply("buffer pool size", &7u32, 7, || {
+            api.get_intermediate_buffer_pool_size()
+        });
+
+        let flags = FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL;
+        let mode = AdapterMode {
+            adapter_handle: adapter,
+            flags,
+        };
+        assert_exact_reply("adapter mode", &mode, flags, || {
+            api.get_adapter_mode(adapter)
+        });
+    }
+
+    #[test]
+    fn adapter_list_must_be_complete_and_valid() {
+        use crate::driver::*;
+        let api = pipe("adapters");
+        let handles = || {
+            api.get_tcpip_bound_adapters_info()
+                .map(|adapters| adapters.iter().map(|a| a.get_handle().0 as usize).collect())
+        };
+
+        let mut list: TcpAdapterList = unsafe { std::mem::zeroed() };
+        assert_exact_reply("no adapters", &list, Vec::new(), handles);
+
+        list.adapter_count = 2;
+        list.adapter_handle[0] = HANDLE(0x1000 as *mut c_void);
+        list.adapter_handle[1] = HANDLE(0x2000 as *mut c_void);
+        assert_exact_reply("two adapters", &list, vec![0x1000, 0x2000], handles);
+
+        // The handle of the third adapter is null.
+        for count in [3, ADAPTER_LIST_SIZE as u32 + 1, u32::MAX] {
+            list.adapter_count = count;
+            assert_eq!(
+                code(with_reply(bytes_of(&list), size_of_val(&list), handles)),
+                ERROR_INVALID_DATA.to_hresult(),
+                "{count} adapters"
+            );
+        }
+
+        list.adapter_handle = [HANDLE(0x1000 as *mut c_void); ADAPTER_LIST_SIZE];
+        list.adapter_count = ADAPTER_LIST_SIZE as u32;
+        let full = with_reply(bytes_of(&list), size_of_val(&list), handles);
+        assert_eq!(
+            full.map(|handles: Vec<_>| handles.len()),
+            Ok(ADAPTER_LIST_SIZE)
+        );
+        list.adapter_count += 1;
+        let overflow = with_reply(bytes_of(&list), size_of_val(&list), handles);
+        assert_eq!(code(overflow), ERROR_INVALID_DATA.to_hresult());
+    }
+
+    #[test]
+    fn oid_reply_must_contain_the_announced_data() {
+        use crate::driver::*;
+        let api = pipe("oid");
+        let adapter = HANDLE(0x1000 as *mut c_void);
+        let header = std::mem::offset_of!(PacketOidData<u32>, data);
+        let mut reply = PacketOidData::new(adapter, 0, 0x0bu32);
+
+        assert_hw_filter(&api, &reply, header + 4, Some(0x0b));
+        for bytes_returned in [0, header, header + 3] {
+            assert_hw_filter(&api, &reply, bytes_returned, None);
+        }
+        // Too short for the hardware filter, but valid for other requests.
+        reply.length = 2;
+        assert_hw_filter(&api, &reply, header + 4, None);
+        let mut request = PacketOidData::new(adapter, 0, 0u32);
+        let result = with_reply(bytes_of(&reply), header + 2, || unsafe {
+            api.ndis_get_request(&mut request)
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!({ request.length }, 2);
+        // Longer than requested.
+        reply.length = 5;
+        assert_hw_filter(&api, &reply, header + 5, None);
+
+        fn assert_hw_filter(
+            api: &Ndisapi,
+            reply: &PacketOidData<u32>,
+            bytes_returned: usize,
+            expected: Option<u32>,
+        ) {
+            let result = with_reply(bytes_of(reply), bytes_returned, || {
+                api.get_hw_packet_filter(reply.adapter_handle)
+            });
+            let length = reply.length;
+            match expected {
+                Some(filter) => assert_eq!(result, Ok(filter)),
+                None => assert_eq!(
+                    code(result),
+                    ERROR_INVALID_DATA.to_hresult(),
+                    "{bytes_returned} bytes, length {length}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn ras_links_reply_must_contain_the_announced_links() {
+        use crate::driver::*;
+        const LINK: usize = size_of::<RasLinkInformation>();
+        let api = pipe("ras");
+        // SAFETY: `RasLinks` holds only integers. It is too large for the stack.
+        let mut links: Box<RasLinks> = unsafe { Box::new_zeroed().assume_init() };
+
+        for (count, bytes_returned, valid) in [
+            (0, 4, true),
+            (0, 3, false),
+            (0, 0, false),
+            (2, 4 + 2 * LINK, true),
+            (2, 4 + 2 * LINK - 1, false),
+            (1, size_of::<RasLinks>(), true),
+            (1, size_of::<RasLinks>() + 1, false),
+            (RAS_LINKS_MAX as u32 + 1, size_of::<RasLinks>(), false),
+        ] {
+            let result = with_reply(bytes_of(&count), bytes_returned, || {
+                api.get_ras_links(HANDLE::default(), &mut links)
+            });
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{count} links, {bytes_returned} bytes"
+            );
         }
     }
 

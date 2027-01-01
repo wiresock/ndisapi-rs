@@ -49,13 +49,15 @@ impl Ndisapi {
         let mut queue_size = 0u32;
 
         // SAFETY: every byte pattern is a valid `u32`.
-        unsafe {
+        let bytes_returned = unsafe {
             self.control_in_out(
                 IOCTL_NDISRD_ADAPTER_QUEUE_SIZE,
                 &adapter_handle,
                 &mut queue_size,
-            )?;
-        }
+            )?
+        };
+        expect_bytes(bytes_returned, size_of::<u32>())?;
+
         Ok(queue_size)
     }
 
