@@ -117,9 +117,9 @@ impl Ndisapi {
                     .ok_or_else(invalid_data)
             });
 
-        // Do not leave a counter behind that is not trustworthy.
+        // Do not leave counters behind that are not trustworthy. Draining relies on them.
         if result.is_err() {
-            packets.clear_packet_success();
+            packets.restore_counters(requested);
         }
         result
     }

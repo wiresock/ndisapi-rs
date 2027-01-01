@@ -453,7 +453,7 @@ impl<'a, const N: usize> EthMRequestMut<'a, N> {
     }
 
     /// Returns the number of packets read, or `None` if the reply is not consistent with a request of
-    /// `size` bytes for `requested` packets.
+    /// `size` bytes for `requested` packets. The driver leaves the number of packets unchanged.
     pub(crate) fn checked_success(
         &self,
         bytes_returned: usize,
@@ -461,7 +461,8 @@ impl<'a, const N: usize> EthMRequestMut<'a, N> {
         requested: u32,
     ) -> Option<usize> {
         let complete = (offset_of!(Self, packets)..=size).contains(&bytes_returned);
-        (complete && self.packet_success <= requested).then_some(self.packet_success as usize)
+        let consistent = self.packet_number == requested && self.packet_success <= requested;
+        (complete && consistent).then_some(self.packet_success as usize)
     }
 
     /// Pretends that the driver has read `packet_success` packets.
@@ -472,6 +473,12 @@ impl<'a, const N: usize> EthMRequestMut<'a, N> {
 
     /// Resets the number of successfully processed packets.
     pub(crate) fn clear_packet_success(&mut self) {
+        self.packet_success = 0;
+    }
+
+    /// Restores the counters of a request for `requested` packets after a failed read.
+    pub(crate) fn restore_counters(&mut self, requested: u32) {
+        self.packet_number = requested;
         self.packet_success = 0;
     }
 

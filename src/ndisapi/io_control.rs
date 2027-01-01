@@ -622,6 +622,47 @@ mod tests {
     }
 
     #[test]
+    fn batch_read_reply_must_not_contradict_the_request() {
+        use crate::driver::*;
+        let api = pipe("batch");
+        let adapter = HANDLE(0x1000 as *mut c_void);
+        let size = std::mem::offset_of!(EthMRequestHeader, end) + 2 * size_of::<usize>();
+        let mut buffers = [IntermediateBuffer::default(); 2];
+        let mut request = EthMRequestMut::<2>::from_iter(adapter, buffers.iter_mut());
+        // The header is the part of the reply that the driver can change.
+        let mut read = |packet_number, packet_success| {
+            let header = EthMRequestHeader {
+                adapter,
+                packet_number,
+                packet_success,
+                end: [],
+            };
+            with_reply(bytes_of(&header), size, || api.read_packets(&mut request))
+        };
+
+        for (packet_number, packet_success) in [(0, 1), (1, 1), (3, 1), (2, 3), (u32::MAX, 0)] {
+            assert_eq!(
+                code(read(packet_number, packet_success)),
+                ERROR_INVALID_DATA.to_hresult(),
+                "{packet_number}, {packet_success}"
+            );
+        }
+        // The failures have not changed the request, so it can be used again.
+        assert_eq!(read(2, 1), Ok(1));
+        assert_eq!(request.drain_success().count(), 1);
+        assert_eq!(request.get_packet_number(), 1);
+
+        /// The start of `EthMRequestMut`.
+        #[repr(C)]
+        struct EthMRequestHeader {
+            adapter: HANDLE,
+            packet_number: u32,
+            packet_success: u32,
+            end: [usize; 0],
+        }
+    }
+
+    #[test]
     fn invalid_requests_never_reach_the_driver() {
         use crate::driver::*;
         // The pipe rejects every driver request with a different error, which shows that these
