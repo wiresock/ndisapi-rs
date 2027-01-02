@@ -8,7 +8,8 @@
 //! - Matching IPv4 and IPv6 addresses/CIDR subnets, protocols (TCP, UDP, ICMP, any), and port ranges
 //!   (TCP, UDP and ICMP rules match IPv4 only, unless `--ipv6` or an IPv6 address is given)
 //! - Finding out what a failed driver call has done: every rule gets a random unique ID, so that it can be
-//!   found in the table. No rule is added to a table that already contains 65536 rules
+//!   found in the table. No rule is added to a table that already contains 65536 rules, except for a
+//!   missing pass-all rule of an adapter in tunnel mode (see below), whose traffic would stop without it
 //! - Inspecting active rules and per-rule hit statistics (`get_packet_filter_table`, `get_packet_filter_table_reset_stats`)
 //! - Switching adapters to tunnel mode, in which the driver applies the rules. In this mode, packets
 //!   that match no rule wait for a program to read them, so the example keeps a pass-all rule for each
@@ -70,7 +71,8 @@ const IPPROTO_ICMPV6: u8 = 58;
 const SMALL_FILTER_TABLE_CAP: usize = 256;
 const MEDIUM_FILTER_TABLE_CAP: usize = 4096;
 const LARGE_FILTER_TABLE_CAP: usize = 65536;
-/// Other programs can add rules too, so a larger table than this session creates can still be read.
+/// A table can grow beyond [`LARGE_FILTER_TABLE_CAP`], because other programs add rules or a missing
+/// pass-all rule has to be added again, and must still be readable then.
 const HUGE_FILTER_TABLE_CAP: usize = 4 * LARGE_FILTER_TABLE_CAP;
 
 /// The largest number of adapters that the driver reports.
@@ -253,7 +255,8 @@ impl std::fmt::Display for Failure {
 
 /// The driver calls that change or read the rules and adapter modes. Unit tests simulate them.
 trait FilterDriver {
-    /// This session adds no rule to a table with this many.
+    /// This session adds no rule to a table with this many, except for a missing pass-all rule of an
+    /// adapter in tunnel mode.
     const MAX_RULES: usize = LARGE_FILTER_TABLE_CAP;
     /// The largest table that can be read.
     const MAX_READABLE_RULES: usize = HUGE_FILTER_TABLE_CAP;
