@@ -15,13 +15,16 @@
 //!   is not filtered until the next command other than `help`, `del` and `cache`
 //! - Toggling the kernel packet filter cache (`enable_packet_filter_cache`, `disable_packet_filter_cache`)
 //! - Safe cleanup on normal exit, Ctrl+C, closing of the console window or a panic: assumes
-//!   exclusive use of the driver's global static filter table during the session, refuses to
-//!   start if the table is already non-empty unless `--allow-existing` is passed, and resets the
-//!   global table on exit only when this session modified it and neither `--keep-rules` nor
-//!   `--allow-existing` was specified. The adapters return to their previous mode, unless
-//!   another program has changed it since. If that fails, or if it is unknown whose mode it is, the
-//!   example reports it and leaves the pass-all rule, so that traffic continues. A packet filter cache that this session turned off is turned back on in every case; the driver has
-//!   no call to query the state it had before
+//!   exclusive use of the driver's global static filter table during the session, refuses to start
+//!   if the table is already non-empty unless `--allow-existing` is passed, and resets the global
+//!   table on exit only when this session modified it and neither `--keep-rules` nor
+//!   `--allow-existing` was specified. The adapters return to their previous mode, unless another
+//!   program has changed it since. The driver does not tell who has set a mode, so if another
+//!   program sets the same tunnel mode on an adapter that this session filters, exiting switches it
+//!   off. If a mode cannot be restored, or if it is unknown whose mode it is, the example reports
+//!   it and leaves the pass-all rule, so that traffic continues. A packet filter cache that this
+//!   session turned off is turned back on in every case; the driver has no call to query the state
+//!   it had before
 //!
 //! The driver itself clears the filter table and resets the adapter modes when the last program that
 //! has it open closes it. Rules kept with `--keep-rules` or `--allow-existing` therefore stay loaded
@@ -75,7 +78,7 @@ const TUNNEL_MODE: FilterFlags = FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL;
 const UNKNOWN_TUNNEL_MODE: &str =
     "it is unknown whether this session or another program has set tunnel mode, so it is left as it is";
 
-/// How often the adapter list or a mode is read before a failure counts.
+/// How often the adapter list, a mode or the filter table is read before a failure counts.
 const READ_ATTEMPTS: usize = 3;
 const READ_RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 50 });
 
@@ -125,18 +128,11 @@ struct PassAllRule {
     adapter: u64,
     /// The unique ID of the rule. It is random, and no other rule had it when this one was added.
     id: Option<u64>,
-    /// Whether the rule is known to have been added. If not, the ID can belong to a rule of another
-    /// program by now, so the table has to be checked before the rule is removed.
-    added: bool,
 }
 
 impl PassAllRule {
     fn new(adapter: u64) -> Self {
-        Self {
-            adapter,
-            id: None,
-            added: false,
-        }
+        Self { adapter, id: None }
     }
 
     fn filter(&self, id: u64) -> StaticFilter {
@@ -335,7 +331,7 @@ fn is_tunnel(mode: FilterFlags) -> bool {
 }
 
 /// Tries a read again if it fails.
-fn retry<T>(read: impl Fn() -> Result<T>) -> Result<T> {
+fn retry<T, E>(read: impl Fn() -> std::result::Result<T, E>) -> std::result::Result<T, E> {
     let mut result = read();
     for _ in 1..READ_ATTEMPTS {
         if result.is_ok() {
@@ -678,7 +674,6 @@ fn ensure_pass_all_rule(
 ) -> std::result::Result<bool, String> {
     let rules = driver.rules()?;
     if rules.iter().any(|rule| pass_all.is(rule)) {
-        pass_all.added = true;
         return Ok(false);
     }
     let id = loop {
@@ -688,11 +683,9 @@ fn ensure_pass_all_rule(
         }
     };
     pass_all.id = Some(id);
-    pass_all.added = false;
     driver
         .add_back(&pass_all.filter(id))
         .map_err(|e| e.to_string())?;
-    pass_all.added = true;
     Ok(true)
 }
 
@@ -705,28 +698,22 @@ fn remove_pass_all_rule(
     let Some(id) = pass_all.id else {
         return Ok(());
     };
-    match driver.rules() {
-        Ok(rules) => {
-            if !rules.iter().any(|rule| pass_all.is(rule)) {
-                return Ok(());
-            }
-            // The driver would remove the first rule with the ID.
-            if rules
-                .iter()
-                .any(|rule| has_id(rule, id) && !pass_all.is(rule))
-            {
-                return Err("another program has added a rule with the same ID".to_string());
-            }
-        }
-        // The rule has been added with an ID that no other rule had.
-        Err(_) if pass_all.added => {}
-        Err(e) => return Err(e),
+    // The ID alone does not tell whose rule it is, so nothing is removed without reading the table.
+    let rules = retry(|| driver.rules())?;
+    if !rules.iter().any(|rule| pass_all.is(rule)) {
+        return Ok(());
+    }
+    // The driver would remove the first rule with the ID.
+    if rules
+        .iter()
+        .any(|rule| has_id(rule, id) && !pass_all.is(rule))
+    {
+        return Err("another program has added a rule with the same ID".to_string());
     }
     let Err(e) = driver.remove_by_id(id) else {
         return Ok(());
     };
     // The rule may be gone nevertheless.
-    pass_all.added = false;
     match driver.rules() {
         Ok(rules) if !rules.iter().any(|rule| pass_all.is(rule)) => Ok(()),
         _ => Err(e.to_string()),
@@ -757,9 +744,6 @@ fn flush_rules(driver: &impl FilterDriver, state: &mut SessionState) -> Result<(
         .filter_map(|pass_all| pass_all.id.map(|id| pass_all.filter(id)))
         .collect();
     driver.replace(&rules)?;
-    for adapter in &mut state.filtered {
-        adapter.pass_all.added = adapter.pass_all.id.is_some();
-    }
     state.leftover_rules.clear();
     Ok(())
 }
@@ -2285,8 +2269,6 @@ mod tests {
         foreign: RefCell<BTreeSet<u64>>,
         /// Adapters that are in tunnel mode because of the session, as far as it can know.
         owned: RefCell<BTreeSet<AdapterId>>,
-        /// IDs of the rules that the session knows to be in the table.
-        known_ids: RefCell<BTreeSet<u64>>,
         /// The number of changes that succeed before all others fail.
         changes_left: Cell<Option<usize>>,
         /// Whether nothing can be read after a change has failed.
@@ -2297,8 +2279,6 @@ mod tests {
         unreadable: Cell<bool>,
         /// Whether the driver cannot report rules.
         rules_unreadable: Cell<bool>,
-        /// Whether reading the rules never fails at random.
-        rules_readable: Cell<bool>,
         /// Whether modes cannot be changed.
         stuck: Cell<bool>,
         /// The last rule ID that has been handed out. They are consecutive, so that another program can
@@ -2448,12 +2428,6 @@ mod tests {
             self.rules.borrow_mut().insert(0, rule);
         }
 
-        fn learn_ids(&self, rules: &[StaticFilter]) {
-            let own = rules.iter().filter(|r| !is_foreign(r));
-            let ids = own.map(|r| r.unique_filter_id);
-            self.known_ids.borrow_mut().extend(ids);
-        }
-
         fn foreign_rules(&self) -> usize {
             self.rules.borrow().iter().filter(|r| is_foreign(r)).count()
         }
@@ -2505,15 +2479,8 @@ mod tests {
         }
 
         fn rules(&self) -> std::result::Result<Vec<StaticFilter>, String> {
-            let result = if self.rules_readable.get() {
-                Ok(self.rules.borrow().clone())
-            } else {
-                self.query(&self.rules_unreadable, || Some(self.rules.borrow().clone()))
-            };
-            if let Ok(rules) = &result {
-                self.learn_ids(rules);
-            }
-            result.map_err(|e| e.to_string())
+            self.query(&self.rules_unreadable, || Some(self.rules.borrow().clone()))
+                .map_err(|e| e.to_string())
         }
 
         fn add_front(&self, rule: &StaticFilter) -> Result<()> {
@@ -2529,9 +2496,7 @@ mod tests {
             self.change(|| {
                 self.rules.borrow_mut().insert(position as usize, *rule);
                 true
-            })?;
-            self.learn_ids(&[*rule]);
-            Ok(())
+            })
         }
 
         fn remove(&self, index: u32) -> Result<()> {
@@ -2546,7 +2511,6 @@ mod tests {
         }
 
         fn remove_by_id(&self, id: u64) -> Result<()> {
-            self.known_ids.borrow_mut().remove(&id);
             self.change(|| {
                 let mut rules = self.rules.borrow_mut();
                 let index = rules.iter().position(|r| has_id(r, id));
@@ -2566,9 +2530,7 @@ mod tests {
             self.change(|| {
                 *self.rules.borrow_mut() = rules.to_vec();
                 true
-            })?;
-            self.learn_ids(rules);
-            Ok(())
+            })
         }
     }
 
@@ -2985,14 +2947,21 @@ mod tests {
     }
 
     #[test]
-    fn pass_all_rules_are_removed_without_reading_the_table() {
-        let driver = FakeDriver::new(&[(1, FilterFlags::empty())]);
+    fn rules_stay_if_the_table_cannot_be_read() {
+        let driver = FakeDriver::new(&[(1, NONE)]);
         let (mut state, _) = session(&driver, &[1]);
-        driver.add_back(&rule("block tcp --dport 80", 1)).unwrap();
-
+        // Another program uses the ID of the pass-all rule.
+        driver.add_foreign_rule(1);
         driver.rules_unreadable.set(true);
+        let (errors, result) = stop_filtering(&driver, &mut state);
+        assert_eq!((errors, result.is_err()), (vec![], true));
+        assert_eq!(driver.modes(), [NONE]);
+        assert_eq!(driver.table(), [row(1, "90"), row(1, "*")]);
+
+        driver.rules.borrow_mut().remove(0);
+        driver.rules_unreadable.set(false);
         assert_eq!(stop_filtering(&driver, &mut state), (vec![], Ok(())));
-        assert_eq!(driver.table(), [row(1, "80")]);
+        assert_eq!(driver.table(), []);
     }
 
     #[test]
@@ -3138,9 +3107,6 @@ mod tests {
             let scope = random.below(3) as usize;
             let (mut state, mut adapters) = session(&driver, &[scope]);
             state.keep_rules = random.below(2) == 0;
-            // In half of the sessions, another program can use even the ID of a pass-all rule that is
-            // there. If the table could not be read then, the ID would be all there is to go by.
-            driver.rules_readable.set(random.below(2) == 0);
             for _ in 0..random.below(16) {
                 // Half of the commands run without failures.
                 let faults = (random.below(2) == 0).then(|| Random(random.below(1 << 16)));
@@ -3188,17 +3154,8 @@ mod tests {
                     // Another program adds a rule. Its ID is one that this session has used, or one
                     // of the next that it would use.
                     11 => {
-                        let last = driver.last_id.get();
-                        let used = u64::from(random.below(3)).min(last);
-                        let next = u64::from(random.below(3)) + 1;
-                        let rules = state.filtered.iter().map(|a| &a.pass_all);
-                        let mut rules = rules.chain(&state.leftover_rules);
-                        let uncertain = rules.find(|rule| !rule.added).and_then(|rule| rule.id);
-                        let used = uncertain.unwrap_or(last - used);
-                        let free = !driver.known_ids.borrow().contains(&used);
-                        let reuse = driver.rules_readable.get() || free;
-                        let reuse = reuse && random.below(2) == 0;
-                        driver.add_foreign_rule(if reuse { used } else { last + next });
+                        let id = driver.last_id.get() + u64::from(random.below(6));
+                        driver.add_foreign_rule(id.saturating_sub(2));
                     }
                     3 => driver.rules.borrow_mut().clear(),
                     4 => {
