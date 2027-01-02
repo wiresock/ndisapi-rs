@@ -1,17 +1,19 @@
 use crate::IphlpNetworkAdapterInfo;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use windows::Win32::NetworkManagement::IpHelper::{CreateIpNetEntry2, DeleteIpNetEntry2};
+use windows::Win32::NetworkManagement::IpHelper::DeleteIpNetEntry2;
 use windows::Win32::Networking::WinSock::NlnsPermanent;
 use windows::Win32::{
-    Foundation::ERROR_OBJECT_ALREADY_EXISTS,
     NetworkManagement::IpHelper::MIB_IPNET_ROW2,
     Networking::WinSock::{AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0},
 };
 
-use super::util::{set_is_router, set_is_unreachable};
+use super::create::CreateIpNetEntry2;
+use super::util::set_physical_address;
 
 impl IphlpNetworkAdapterInfo {
     /// Adds an IPv4 NDP entry for the network interface.
+    ///
+    /// The entry is permanent and is marked neither as a router nor as unreachable.
     ///
     /// # Arguments
     ///
@@ -20,7 +22,9 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `Option<MIB_IPNET_ROW2>`: Some with a MIB_IPNET_ROW2 if successful, None otherwise.
+    /// * `Option<MIB_IPNET_ROW2>`: Some with a MIB_IPNET_ROW2 if the entry was created, None otherwise.
+    ///   An entry that already exists for the address is left unchanged and yields None, because its
+    ///   hardware address may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -42,27 +46,17 @@ impl IphlpNetworkAdapterInfo {
         net_row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(address.octets());
         net_row.InterfaceIndex = self.if_index;
         net_row.InterfaceLuid = self.luid.into();
-        net_row.PhysicalAddress.copy_from_slice(&hw_address);
-        net_row.PhysicalAddressLength = 6;
+        set_physical_address(&mut net_row, hw_address);
         net_row.State = NlnsPermanent;
-        unsafe {
-            set_is_router(&mut net_row, true);
-            set_is_unreachable(&mut net_row, true);
-        }
 
-        match unsafe { CreateIpNetEntry2(&net_row) }.ok() {
-            Ok(_) => Some(net_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(net_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateIpNetEntry2(&net_row) }
+            .is_ok()
+            .then_some(net_row)
     }
 
     /// Adds an IPv6 NDP entry for the network interface.
+    ///
+    /// The entry is permanent and is marked neither as a router nor as unreachable.
     ///
     /// # Arguments
     ///
@@ -71,7 +65,9 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `Option<MIB_IPNET_ROW2>`: Some with a MIB_IPNET_ROW2 if successful, None otherwise.
+    /// * `Option<MIB_IPNET_ROW2>`: Some with a MIB_IPNET_ROW2 if the entry was created, None otherwise.
+    ///   An entry that already exists for the address is left unchanged and yields None, because its
+    ///   hardware address may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -94,24 +90,12 @@ impl IphlpNetworkAdapterInfo {
         };
         net_row.InterfaceIndex = self.ipv6_if_index;
         net_row.InterfaceLuid = self.luid.into();
-        net_row.PhysicalAddress.copy_from_slice(&hw_address);
-        net_row.PhysicalAddressLength = 6;
+        set_physical_address(&mut net_row, hw_address);
         net_row.State = NlnsPermanent;
-        unsafe {
-            set_is_router(&mut net_row, true);
-            set_is_unreachable(&mut net_row, true);
-        }
 
-        match unsafe { CreateIpNetEntry2(&net_row) }.ok() {
-            Ok(_) => Some(net_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(net_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateIpNetEntry2(&net_row) }
+            .is_ok()
+            .then_some(net_row)
     }
 
     /// Removes an NDP entry by a MIB_IPNET_ROW2 reference.

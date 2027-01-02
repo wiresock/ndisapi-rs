@@ -17,11 +17,9 @@ async fn async_loop(adapter: &mut AsyncNdisapiAdapter) -> Result<()> {
     let mut packet = IntermediateBuffer::default();
 
     loop {
-        // Read a packet from the adapter.
-        let result = adapter.read_packet(&mut packet).await;
-        if result.is_err() {
-            continue;
-        }
+        // Read a packet from the adapter. An empty queue is waited for, so an error does not go away by
+        // itself and retrying at once would only spin.
+        adapter.read_packet(&mut packet).await?;
 
         // Print packet information.
         if packet.get_device_flags() == DirectionFlags::PACKET_FLAG_ON_SEND {
@@ -49,7 +47,7 @@ async fn async_loop(adapter: &mut AsyncNdisapiAdapter) -> Result<()> {
 }
 
 /// This async function runs the main logic of the program.
-async fn main_async(adapter: &mut AsyncNdisapiAdapter) {
+async fn main_async(adapter: &mut AsyncNdisapiAdapter) -> Result<()> {
     // Prompts the user to press ENTER to exit.
     println!("Press ENTER to exit");
 
@@ -57,8 +55,9 @@ async fn main_async(adapter: &mut AsyncNdisapiAdapter) {
     // `tx` is the transmitter and `rx` is the receiver end of the channel.
     let (tx, rx) = oneshot::channel::<()>();
 
-    // Spawns a new thread using Tokio's runtime, that waits for the user to press ENTER.
-    tokio::spawn(async move {
+    // Spawns a thread that waits for the user to press ENTER. It is not a Tokio task, because the
+    // runtime would wait for the blocking read to finish before the program could exit.
+    std::thread::spawn(move || {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).unwrap();
 
@@ -68,7 +67,7 @@ async fn main_async(adapter: &mut AsyncNdisapiAdapter) {
 
     // Waits for either the server to return a result or the thread with `rx` to receive a message.
     // This is achieved by using the select! macro which polls multiple futures and blocks until one of them is ready.
-    let result = tokio::select! {
+    tokio::select! {
         // The async_loop function reads from the adapter and processes the packets.
         result = async_loop(adapter) => result,
         // If the receiver end of the channel receives a message, the program prints "Shutting down..." and returns Ok(()).
@@ -76,11 +75,6 @@ async fn main_async(adapter: &mut AsyncNdisapiAdapter) {
             println!("Shutting down...");
             Ok(()) // Thread returns Ok() if it receives the message successfully.
         }
-    };
-
-    // Prints any errors that may have occurred during the program's execution.
-    if let Err(e) = result {
-        eprintln!("Server error: {}", e);
     }
 }
 
@@ -134,8 +128,7 @@ async fn main() -> Result<()> {
             .unwrap();
 
     // Execute the main_async function using the previously defined adapter.
-    main_async(&mut adapter).await;
-    Ok(())
+    main_async(&mut adapter).await
 }
 
 /// Print detailed information about a network packet.

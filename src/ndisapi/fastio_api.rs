@@ -10,8 +10,9 @@
 
 use std::mem::size_of;
 
-use windows::{core::Result, Win32::System::IO::DeviceIoControl};
+use windows::core::Result;
 
+use super::io_control::{invalid_data, invalid_parameter};
 use super::Ndisapi;
 use crate::driver::*;
 
@@ -145,7 +146,46 @@ impl<'a, const N: usize> Extend<&'a IntermediateBuffer> for IntermediateBufferAr
     }
 }
 
+/// Returns the number of slots before the first empty one.
+fn leading_packets<T>(packets: &[Option<T>]) -> usize {
+    packets.iter().take_while(|packet| packet.is_some()).count()
+}
+
+/// Validates the packet counter returned for an unsorted request that offered `offered` packets.
+fn checked_count(bytes_returned: usize, count: u32, offered: usize) -> Result<usize> {
+    // Reads and sends share one layout, in which the counter is the last field.
+    if bytes_returned == size_of::<UnsortedSendRequest<1>>() && count as usize <= offered {
+        Ok(count as usize)
+    } else {
+        Err(invalid_data())
+    }
+}
+
 impl Ndisapi {
+    /// Issues one of the two unsorted send requests.
+    fn send_packets_unsorted<const N: usize>(
+        &self,
+        code: u32,
+        packets: &[Option<&IntermediateBuffer>; N],
+        packets_num: usize,
+    ) -> Result<usize> {
+        // The driver dereferences the first `packets_num` slots without knowing where the array ends.
+        if packets_num > leading_packets(packets) {
+            return Err(invalid_parameter());
+        }
+
+        let mut request = UnsortedSendRequest::<N> {
+            packets: Some(packets),
+            packets_num: packets_num as u32,
+        };
+
+        // SAFETY: the first `packets_num` slots refer to live buffers that the driver only reads, and
+        // it changes nothing in the request itself but the packet counter.
+        let bytes_returned = unsafe { self.control_inout(code, &mut request)? };
+
+        checked_count(bytes_returned, request.packets_num, packets_num)
+    }
+
     /// This function adds a secondary Fast I/O shared memory section to the NDIS filter driver,
     /// allowing faster communication between user-mode applications and the driver.
     ///
@@ -155,36 +195,35 @@ impl Ndisapi {
     ///
     /// # Arguments
     ///
-    /// * `fast_io_section`: A mutable reference to a `FastIoSection<N>` object representing
+    /// * `fast_io_section`: A pointer to a `FastIoSection<N>` object representing
     ///   the shared memory section to be added.
     ///
     /// # Returns
     ///
-    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
-    pub fn add_secondary_fast_io<const N: usize>(
+    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error. A section that is
+    ///   null, empty or not aligned to four bytes is rejected with `ERROR_INVALID_PARAMETER`.
+    ///
+    /// # Safety
+    ///
+    /// The driver maps the section and accesses it asynchronously, and there is no request that
+    /// unregisters it. The caller must guarantee that:
+    ///
+    /// * `fast_io_section` points to a valid, writable `FastIoSection<N>` that is aligned to at least
+    ///   four bytes. Both sides access the header with interlocked 32-bit operations, and the packed
+    ///   type does not guarantee this alignment, so wrap it in a `#[repr(align(4))]` type or allocate
+    ///   it with a suitable layout;
+    /// * the memory stays allocated and is not moved until this `Ndisapi` instance is dropped;
+    /// * all access to the section meanwhile goes through raw pointers and follows the
+    ///   synchronization protocol of the section header, because the driver writes to it.
+    pub unsafe fn add_secondary_fast_io<const N: usize>(
         &self,
-        fast_io_section: &mut FastIoSection<N>,
+        fast_io_section: *mut FastIoSection<N>,
     ) -> Result<()> {
-        let params = InitializeFastIoParams::<N> {
-            header_ptr: fast_io_section as *mut FastIoSection<N>,
-            data_size: N as u32,
-        };
+        let params = InitializeFastIoParams::new(fast_io_section).ok_or_else(invalid_parameter)?;
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_ADD_SECOND_FAST_IO_SECTION,
-                Some(&params as *const InitializeFastIoParams<N> as *const std::ffi::c_void),
-                size_of::<InitializeFastIoParams<N>>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the caller guarantees that the section is valid and stays so until the driver
+        // handle is closed.
+        unsafe { self.control_in(IOCTL_NDISRD_ADD_SECOND_FAST_IO_SECTION, &params) }
     }
 
     /// This function initializes the fast I/O mechanism for the NDIS filter driver and
@@ -197,36 +236,35 @@ impl Ndisapi {
     ///
     /// # Arguments
     ///
-    /// * `fast_io_section`: A mutable reference to a `FastIoSection<N>` object representing
+    /// * `fast_io_section`: A pointer to a `FastIoSection<N>` object representing
     ///   the shared memory section to be submitted.
     ///
     /// # Returns
     ///
-    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error.
-    pub fn initialize_fast_io<const N: usize>(
+    /// * `Result<()>`: If successful, returns `Ok(())`. Otherwise, returns an error. A section that is
+    ///   null, empty or not aligned to four bytes is rejected with `ERROR_INVALID_PARAMETER`.
+    ///
+    /// # Safety
+    ///
+    /// The driver maps the section and accesses it asynchronously, and there is no request that
+    /// unregisters it. The caller must guarantee that:
+    ///
+    /// * `fast_io_section` points to a valid, writable `FastIoSection<N>` that is aligned to at least
+    ///   four bytes. Both sides access the header with interlocked 32-bit operations, and the packed
+    ///   type does not guarantee this alignment, so wrap it in a `#[repr(align(4))]` type or allocate
+    ///   it with a suitable layout;
+    /// * the memory stays allocated and is not moved until this `Ndisapi` instance is dropped;
+    /// * all access to the section meanwhile goes through raw pointers and follows the
+    ///   synchronization protocol of the section header, because the driver writes to it.
+    pub unsafe fn initialize_fast_io<const N: usize>(
         &self,
-        fast_io_section: &mut FastIoSection<N>,
+        fast_io_section: *mut FastIoSection<N>,
     ) -> Result<()> {
-        let params = InitializeFastIoParams::<N> {
-            header_ptr: fast_io_section as *mut FastIoSection<N>,
-            data_size: N as u32,
-        };
+        let params = InitializeFastIoParams::new(fast_io_section).ok_or_else(invalid_parameter)?;
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_INITIALIZE_FAST_IO,
-                Some(&params as *const InitializeFastIoParams<N> as *const std::ffi::c_void),
-                size_of::<InitializeFastIoParams<N>>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the caller guarantees that the section is valid and stays so until the driver
+        // handle is closed.
+        unsafe { self.control_in(IOCTL_NDISRD_INITIALIZE_FAST_IO, &params) }
     }
 
     /// This function is used to read packets from the NDIS filter driver. It does not consider
@@ -239,7 +277,7 @@ impl Ndisapi {
     ///
     /// # Arguments
     ///
-    /// * `packets`: A reference to an array of `Option<&mut IntermediateBuffer>` objects, where the
+    /// * `packets`: A mutable reference to an array of `Option<&mut IntermediateBuffer>` objects, where the
     ///   read packets will be stored. Each `Option<&mut IntermediateBuffer>` represents a slot for a packet.
     ///
     /// # Returns
@@ -247,35 +285,30 @@ impl Ndisapi {
     /// * `Result<usize>`: If successful, returns `Ok(usize)` with the number of packets read.
     ///   Otherwise, returns an error.
     ///
-    /// # Safety
+    /// # Errors
     ///
-    /// This function performs a device I/O control operation, which is unsafe as it can cause
-    /// undefined behavior if not used correctly. The caller must ensure that the `packets` array
-    /// is valid and that `N` does not exceed the size of the array.
+    /// Returns `ERROR_INVALID_PARAMETER` if the first slot is `None`. Only the slots before the first
+    /// `None` are offered to the driver.
     pub fn read_packets_unsorted<const N: usize>(
         &self,
-        packets: &[Option<&mut IntermediateBuffer>; N],
+        packets: &mut [Option<&mut IntermediateBuffer>; N],
     ) -> Result<usize> {
+        let packets_num = leading_packets(packets);
+        if packets_num == 0 {
+            return Err(invalid_parameter());
+        }
+
         let mut request = UnsortedReadRequest::<N> {
             packets: Some(packets),
-            packets_num: N as u32,
+            packets_num: packets_num as u32,
         };
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_READ_PACKETS_UNSORTED,
-                Some(&request as *const UnsortedReadRequest<N> as *const std::ffi::c_void),
-                size_of::<UnsortedReadRequest<N>>() as u32,
-                Some(&mut request as *mut UnsortedReadRequest<N> as *mut std::ffi::c_void),
-                size_of::<UnsortedReadRequest<N>>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(request.packets_num as usize),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the leading `packets_num` slots refer to live, exclusively borrowed buffers, and
+        // the driver changes nothing in the request itself but the packet counter.
+        let bytes_returned =
+            unsafe { self.control_inout(IOCTL_NDISRD_READ_PACKETS_UNSORTED, &mut request)? };
+
+        checked_count(bytes_returned, request.packets_num, packets_num)
     }
 
     /// This function is used to send packets to the network adapters. It does not consider
@@ -294,39 +327,27 @@ impl Ndisapi {
     ///
     /// # Returns
     ///
-    /// * `Result<usize>`: If successful, returns `Ok(usize)` with the number of packets sent.
-    ///   Otherwise, returns an error.
+    /// * `Result<usize>`: If successful, returns `Ok(usize)` with the number of packets the driver
+    ///   accepted. Otherwise, returns an error.
     ///
-    /// # Safety
+    /// A successful call can accept only part of the batch. The count is a tally: it is neither a
+    /// completed prefix of `packets` nor an offset from which to retry, because rejected packets can
+    /// be anywhere in the array.
     ///
-    /// This function performs a device I/O control operation, which is unsafe as it can cause
-    /// undefined behavior if not used correctly. The caller must ensure that the `packets` array
-    /// is valid and that `N` does not exceed the size of the array.
+    /// # Errors
+    ///
+    /// Returns `ERROR_INVALID_PARAMETER` if `packets_num` exceeds `N`, or if any of the first
+    /// `packets_num` slots is `None`.
     pub fn send_packets_to_adapters_unsorted<const N: usize>(
         &self,
         packets: &[Option<&IntermediateBuffer>; N],
         packets_num: usize,
     ) -> Result<usize> {
-        let mut request = UnsortedSendRequest::<N> {
-            packets: Some(packets),
-            packets_num: packets_num as u32,
-        };
-
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SEND_PACKET_TO_ADAPTER_UNSORTED,
-                Some(&request as *const UnsortedSendRequest<N> as *const std::ffi::c_void),
-                size_of::<UnsortedSendRequest<N>>() as u32,
-                Some(&mut request as *mut UnsortedSendRequest<N> as *mut std::ffi::c_void),
-                size_of::<UnsortedReadRequest<N>>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(request.packets_num as usize),
-            Err(e) => Err(e),
-        }
+        self.send_packets_unsorted(
+            IOCTL_NDISRD_SEND_PACKET_TO_ADAPTER_UNSORTED,
+            packets,
+            packets_num,
+        )
     }
 
     /// This function is used to send packets to the Microsoft TCP/IP protocol driver. It does not consider
@@ -345,38 +366,41 @@ impl Ndisapi {
     ///
     /// # Returns
     ///
-    /// * `Result<usize>`: If successful, returns `Ok(usize)` with the number of packets sent.
-    ///   Otherwise, returns an error.
+    /// * `Result<usize>`: If successful, returns `Ok(usize)` with the number of packets the driver
+    ///   accepted. Otherwise, returns an error.
     ///
-    /// # Safety
+    /// A successful call can accept only part of the batch. The count is a tally: it is neither a
+    /// completed prefix of `packets` nor an offset from which to retry, because rejected packets can
+    /// be anywhere in the array.
     ///
-    /// This function performs a device I/O control operation, which is unsafe as it can cause
-    /// undefined behavior if not used correctly. The caller must ensure that the `packets` array
-    /// is valid and that `N` does not exceed the size of the array.
+    /// # Errors
+    ///
+    /// Returns `ERROR_INVALID_PARAMETER` if `packets_num` exceeds `N`, or if any of the first
+    /// `packets_num` slots is `None`.
     pub fn send_packets_to_mstcp_unsorted<const N: usize>(
         &self,
         packets: &[Option<&IntermediateBuffer>; N],
         packets_num: usize,
     ) -> Result<usize> {
-        let mut request = UnsortedSendRequest::<N> {
-            packets: Some(packets),
-            packets_num: packets_num as u32,
-        };
+        self.send_packets_unsorted(
+            IOCTL_NDISRD_SEND_PACKET_TO_MSTCP_UNSORTED,
+            packets,
+            packets_num,
+        )
+    }
+}
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SEND_PACKET_TO_MSTCP_UNSORTED,
-                Some(&request as *const UnsortedSendRequest<N> as *const std::ffi::c_void),
-                size_of::<UnsortedSendRequest<N>>() as u32,
-                Some(&mut request as *mut UnsortedSendRequest<N> as *mut std::ffi::c_void),
-                size_of::<UnsortedSendRequest<N>>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(request.packets_num as usize),
-            Err(e) => Err(e),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsorted_reply_must_have_the_exact_request_size() {
+        let size = size_of::<UnsortedSendRequest<1>>();
+        assert_eq!(checked_count(size, 2, 2).unwrap(), 2);
+        assert_eq!(checked_count(size, 0, 2).unwrap(), 0);
+        assert!(checked_count(size - 1, 2, 2).is_err());
+        assert!(checked_count(size + 1, 2, 2).is_err());
+        assert!(checked_count(size, 3, 2).is_err());
     }
 }

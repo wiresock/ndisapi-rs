@@ -1,3 +1,5 @@
+use super::create::{CreateIpForwardEntry2, InitializeIpForwardEntry};
+use super::util::table_rows;
 use crate::{IfLuid, IphlpNetworkAdapterInfo};
 use ipnetwork::IpNetwork;
 use std::collections::VecDeque;
@@ -6,10 +8,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::{
-    Foundation::ERROR_OBJECT_ALREADY_EXISTS,
-    NetworkManagement::IpHelper::{
-        CreateIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
-    },
+    NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
     Networking::WinSock::{
         NlroManual, AF_INET, AF_INET6, IN6_ADDR, IN_ADDR, MIB_IPPROTO_NT_STATIC,
     },
@@ -24,7 +23,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: VecDeque of MIB_IPFORWARD_ROW2 on success
+    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: the routes that were created. Routes that already exist are
+    ///   left unchanged and are not included, because they do not belong to the caller.
     ///
     /// # Safety
     ///
@@ -59,13 +59,8 @@ impl IphlpNetworkAdapterInfo {
                 forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
                 forward_row.Origin = NlroManual;
 
-                match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-                    Ok(_) => ret_val.push_back(forward_row),
-                    Err(err) => {
-                        if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                            ret_val.push_back(forward_row);
-                        }
-                    }
+                if unsafe { CreateIpForwardEntry2(&forward_row) }.is_ok() {
+                    ret_val.push_back(forward_row);
                 }
             }
         }
@@ -81,7 +76,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// # Returns
     ///
-    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: VecDeque of MIB_IPFORWARD_ROW2 on success
+    /// * `VecDeque<MIB_IPFORWARD_ROW2>`: the routes that were created. Routes that already exist are
+    ///   left unchanged and are not included, because they do not belong to the caller.
     ///
     /// # Safety
     ///
@@ -111,13 +107,8 @@ impl IphlpNetworkAdapterInfo {
                 forward_row.Protocol = MIB_IPPROTO_NT_STATIC;
                 forward_row.Origin = NlroManual;
 
-                match unsafe { CreateIpForwardEntry2(&forward_row) }.ok() {
-                    Ok(_) => return_value.push_back(forward_row),
-                    Err(err) => {
-                        if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                            return_value.push_back(forward_row);
-                        }
-                    }
+                if unsafe { CreateIpForwardEntry2(&forward_row) }.is_ok() {
+                    return_value.push_back(forward_row);
                 }
             }
         }
@@ -186,14 +177,11 @@ impl IphlpNetworkAdapterInfo {
 
         match unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) }.ok() {
             Ok(_) => {
-                let num_entries = unsafe { (*table).NumEntries };
-
                 // Track whether every matching route was removed successfully rather than
                 // unconditionally returning `true` and silently dropping individual failures.
                 let mut success = true;
-                for i in 0..num_entries {
-                    let entry = unsafe { &mut (*table).Table[i as usize] };
-
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid {
                         success &= unsafe { DeleteIpForwardEntry2(entry) }.is_ok();
                     }

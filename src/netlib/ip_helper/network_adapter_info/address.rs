@@ -1,3 +1,5 @@
+use super::create::{CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry};
+use super::util::table_rows;
 use crate::IfLuid;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -5,11 +7,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::{
-    Foundation::ERROR_OBJECT_ALREADY_EXISTS,
-    NetworkManagement::IpHelper::{
-        CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry, InitializeUnicastIpAddressEntry,
-        MIB_UNICASTIPADDRESS_ROW,
-    },
+    NetworkManagement::IpHelper::{DeleteUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW},
     Networking::WinSock::{
         IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, AF_INET6,
         IN6_ADDR, IN6_ADDR_0,
@@ -35,7 +33,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// * `Option<MIB_UNICASTIPADDRESS_ROW>` - Returns `Some(MIB_UNICASTIPADDRESS_ROW)` if the
     ///   unicast address is successfully added to the network interface, or `None` if the
-    ///   operation fails.
+    ///   operation fails. An address that already exists on the interface is left unchanged and
+    ///   yields `None`, because its settings may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -66,17 +65,9 @@ impl IphlpNetworkAdapterInfo {
         address_row.OnLinkPrefixLength = prefix_length;
         address_row.DadState = IpDadStatePreferred;
 
-        // Call the CreateUnicastIpAddressEntry function (you need to implement this function)
-        match unsafe { CreateUnicastIpAddressEntry(&address_row).ok() } {
-            Ok(_) => Some(address_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(address_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateUnicastIpAddressEntry(&address_row) }
+            .is_ok()
+            .then_some(address_row)
     }
 
     /// Adds an IPv6 unicast address to the network interface.
@@ -95,7 +86,8 @@ impl IphlpNetworkAdapterInfo {
     ///
     /// * `Option<MIB_UNICASTIPADDRESS_ROW>` - Returns `Some(MIB_UNICASTIPADDRESS_ROW)` if the
     ///   unicast address is successfully added to the network interface, or `None` if the
-    ///   operation fails.
+    ///   operation fails. An address that already exists on the interface is left unchanged and
+    ///   yields `None`, because its settings may differ and it does not belong to the caller.
     ///
     /// # Safety
     ///
@@ -130,16 +122,9 @@ impl IphlpNetworkAdapterInfo {
         address_row.OnLinkPrefixLength = prefix_length;
         address_row.DadState = IpDadStatePreferred;
 
-        match unsafe { CreateUnicastIpAddressEntry(&address_row) }.ok() {
-            Ok(_) => Some(address_row),
-            Err(err) => {
-                if err == ERROR_OBJECT_ALREADY_EXISTS.into() {
-                    Some(address_row)
-                } else {
-                    None
-                }
-            }
-        }
+        unsafe { CreateUnicastIpAddressEntry(&address_row) }
+            .is_ok()
+            .then_some(address_row)
     }
 
     /// Removes a unicast IP address from the network adapter using a reference to a `MIB_UNICASTIPADDRESS_ROW`.
@@ -185,8 +170,8 @@ impl IphlpNetworkAdapterInfo {
                 // Accumulate per-entry results so a single failed deletion is reported instead of
                 // being masked by an unconditional `true`.
                 let mut success = true;
-                for i in 0..unsafe { (*table).NumEntries } {
-                    let entry = unsafe { &mut (*table).Table[i as usize] };
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid {
                         success &= unsafe { DeleteUnicastIpAddressEntry(entry) }.is_ok();
                     }
@@ -221,9 +206,8 @@ impl IphlpNetworkAdapterInfo {
                 // Report failure if a matching entry could not be deleted instead of always
                 // returning `true`.
                 let mut success = true;
-                for i in 0..unsafe { (*table).NumEntries } {
-                    let entry = unsafe { &(*table).Table[i as usize] };
-
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid
                         && Ipv4Addr::from(
                             unsafe { entry.Address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes(),
@@ -263,9 +247,8 @@ impl IphlpNetworkAdapterInfo {
                 // Report failure if a matching entry could not be deleted instead of always
                 // returning `true`.
                 let mut success = true;
-                for i in 0..unsafe { (*table).NumEntries } {
-                    let entry = unsafe { &(*table).Table[i as usize] };
-
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     if IfLuid::from(entry.InterfaceLuid) == self.luid
                         && Ipv6Addr::from(unsafe { entry.Address.Ipv6.sin6_addr.u.Byte }) == address
                     {
@@ -290,13 +273,9 @@ impl IphlpNetworkAdapterInfo {
 
         match unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) }.ok() {
             Ok(_) => {
-                let num_entries = unsafe { (*table).NumEntries };
-
                 // Iterate through all entries in the table
-                let table_slice = unsafe {
-                    std::slice::from_raw_parts((*table).Table.as_ptr(), num_entries as usize)
-                };
-                for entry in table_slice {
+                let rows = unsafe { table_rows(&raw const (*table).Table, (*table).NumEntries) };
+                for entry in rows {
                     // Check if this entry belongs to our adapter
                     if IfLuid::from(entry.InterfaceLuid) == self.luid {
                         let prefix_length = entry.OnLinkPrefixLength;

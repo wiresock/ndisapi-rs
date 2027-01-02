@@ -58,10 +58,23 @@ pub const FILTER_PACKET_PASS: u32 = 1;
 pub const FILTER_PACKET_DROP: u32 = 2;
 /// Redirects the packet for processing in user-mode.
 pub const FILTER_PACKET_REDIRECT: u32 = 3;
-/// Allows the packet to pass through the filter and redirects a copy of it for processing by user-mode application.
+/// Passes the original packet and delivers one observation copy of it to the user-mode application.
+///
+/// This holds in every adapter mode, including tunnel mode, so the copy must not be re-injected:
+/// that would duplicate the packet.
 pub const FILTER_PACKET_PASS_RDR: u32 = 4;
-/// Drops the packet and and redirects a copy of it for processing by user-mode application.
+/// Drops the original packet and delivers one observation copy of it to the user-mode application.
+///
+/// This holds in every adapter mode, including tunnel mode, so the copy must not be re-injected:
+/// that would undo the drop.
 pub const FILTER_PACKET_DROP_RDR: u32 = 5;
+
+/// Marks a static filter whose adapter could not be mapped to a handle of the current process.
+///
+/// The C++ SDK stores this value in tables it reads for 32-bit processes on 64-bit Windows. It is
+/// neither a usable adapter handle nor the all-adapters wildcard (zero), so the functions that load
+/// filters into the driver reject it with `ERROR_INVALID_HANDLE`.
+pub const STATIC_FILTER_ADAPTER_UNMAPPED: u64 = 0xFFFF_FFFF;
 
 // Define bitflag structures for filter flags, direction flags, and various protocol-specific filter flags
 bitflags! {
@@ -208,7 +221,7 @@ bitflags! {
 }
 
 bitflags! {
-    /// FilterLayerFlags represent the validation flags for various filter layers.
+    /// FilterLayerFlags represent the validation flags for various filter layers and filter attributes.
     ///
     /// These flags are used to specify which layers of a packet the filter should consider
     /// when determining whether to process the packet. They are typically used in conjunction
@@ -223,5 +236,11 @@ bitflags! {
 
         /// TRANSPORT_LAYER_VALID: Indicates that the Transport Layer filter fields are valid and should be considered in the filtering process.
         const TRANSPORT_LAYER_VALID = 4;
+
+        /// PROCESS_ID_VALID: Indicates that the process ID is valid. The driver removes the filter when that process exits.
+        const PROCESS_ID_VALID = 8;
+
+        /// FILTER_ID_VALID: Indicates that the unique filter ID is valid.
+        const FILTER_ID_VALID = 16;
     }
 }

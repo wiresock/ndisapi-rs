@@ -10,7 +10,7 @@
 //! submodule.
 
 // Import required external crates and types
-use std::mem::size_of;
+use std::mem::{offset_of, size_of, size_of_val};
 use windows::{
     core::Result,
     Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INVALID_PARAMETER, HANDLE},
@@ -439,6 +439,49 @@ pub struct EthMRequest<'a, const N: usize> {
 
 /// Provides methods for manipulating the `EthPacketMut` instances within an `EthMRequestMut`.
 impl<'a, const N: usize> EthMRequestMut<'a, N> {
+    /// Returns the size in bytes of the part of the request that holds the first `packet_number`
+    /// packets, or `None` if the request is empty or any of those slots has no buffer.
+    ///
+    /// The driver dereferences the first `packet_number` slots, so a request must not be issued
+    /// unless they are all filled. A partially drained request can violate that.
+    pub(crate) fn request_size(&self) -> Option<usize> {
+        let packets = self.packets.get(..self.packet_number as usize)?;
+        if packets.is_empty() || packets.iter().any(|packet| packet.buffer.is_none()) {
+            return None;
+        }
+        Some(offset_of!(Self, packets) + size_of_val(packets))
+    }
+
+    /// Returns the number of packets read, or `None` if the reply is not consistent with a request of
+    /// `size` bytes for `requested` packets. The driver leaves the number of packets unchanged.
+    pub(crate) fn checked_success(
+        &self,
+        bytes_returned: usize,
+        size: usize,
+        requested: u32,
+    ) -> Option<usize> {
+        let complete = (offset_of!(Self, packets)..=size).contains(&bytes_returned);
+        let consistent = self.packet_number == requested && self.packet_success <= requested;
+        (complete && consistent).then_some(self.packet_success as usize)
+    }
+
+    /// Pretends that the driver has read `packet_success` packets.
+    #[cfg(test)]
+    pub(crate) fn set_packet_success(&mut self, packet_success: u32) {
+        self.packet_success = packet_success;
+    }
+
+    /// Resets the number of successfully processed packets.
+    pub(crate) fn clear_packet_success(&mut self) {
+        self.packet_success = 0;
+    }
+
+    /// Restores the counters of a request for `requested` packets after a failed read.
+    pub(crate) fn restore_counters(&mut self, requested: u32) {
+        self.packet_number = requested;
+        self.packet_success = 0;
+    }
+
     /// Creates a new `EthMRequestMut` with the specified adapter handle.
     ///
     /// All packets in the request are initialized to empty.
@@ -673,6 +716,19 @@ impl<'a, const N: usize> EthMRequestMut<'a, N> {
 
 /// Provides methods for manipulating the `EthPacket` instances within an `EthMRequest`.
 impl<'a, const N: usize> EthMRequest<'a, N> {
+    /// Returns the size in bytes of the part of the request that holds the first `packet_number`
+    /// packets, or `None` if the request is empty or any of those slots has no buffer.
+    ///
+    /// The driver dereferences the first `packet_number` slots, so a request must not be issued
+    /// unless they are all filled. A partially drained request can violate that.
+    pub(crate) fn request_size(&self) -> Option<usize> {
+        let packets = self.packets.get(..self.packet_number as usize)?;
+        if packets.is_empty() || packets.iter().any(|packet| packet.buffer.is_none()) {
+            return None;
+        }
+        Some(offset_of!(Self, packets) + size_of_val(packets))
+    }
+
     /// Creates a new `EthMRequest` with the specified adapter handle.
     ///
     /// All packets in the request are initialized to empty.
@@ -948,6 +1004,13 @@ impl<T> PacketOidData<T> {
             data,
         }
     }
+
+    /// Returns the size in bytes of the header and the first `length` bytes of `data`, or `None` if
+    /// `length` is zero or exceeds the size of `data`.
+    pub(crate) fn request_size(&self) -> Option<usize> {
+        let length = self.length as usize;
+        (length != 0 && length <= size_of::<T>()).then(|| offset_of!(Self, data) + length)
+    }
 }
 
 /// This structure contains information about a RAS (Remote Access Service) link.
@@ -1035,6 +1098,17 @@ impl RasLinks {
     pub fn get_number_of_links(&self) -> usize {
         self.number_of_links as usize
     }
+
+    /// Checks that a structure filled by the driver, which wrote `bytes_returned` bytes, contains all
+    /// the links that it announces.
+    pub(crate) fn is_reply_valid(&self, bytes_returned: usize) -> bool {
+        bytes_returned <= size_of::<Self>()
+            && bytes_returned
+                .checked_sub(offset_of!(Self, ras_links))
+                .is_some_and(|bytes| {
+                    self.get_number_of_links() <= bytes / size_of::<RasLinkInformation>()
+                })
+    }
 }
 
 #[cfg(test)]
@@ -1065,5 +1139,76 @@ mod tests {
                 + 2 * std::mem::size_of::<u32>(),
             std::mem::size_of::<EthMRequest<1>>()
         );
+    }
+
+    #[test]
+    fn request_size_covers_only_filled_slots() {
+        let mut buffers = [IntermediateBuffer::default(); 3];
+        let slot = size_of::<EthPacketMut>();
+        let header = size_of::<EthMRequestMut<0>>();
+
+        let mut request =
+            EthMRequestMut::<4>::from_iter(HANDLE::default(), buffers.iter_mut().take(3));
+        assert_eq!(request.request_size(), Some(header + 3 * slot));
+
+        // Draining the first packet leaves a hole in front of the two others.
+        request.packet_success = 1;
+        let drained = request.drain_success().next().unwrap();
+        assert_eq!(request.get_packet_number(), 2);
+        assert_eq!(request.request_size(), None);
+
+        request.push(drained).unwrap();
+        assert_eq!(request.request_size(), Some(header + 3 * slot));
+
+        request.reset();
+        assert_eq!(request.request_size(), None);
+    }
+
+    #[test]
+    fn batch_reply_must_match_the_request() {
+        let mut buffers = [IntermediateBuffer::default(); 2];
+        let mut request = EthMRequestMut::<4>::from_iter(HANDLE::default(), buffers.iter_mut());
+        let size = request.request_size().unwrap();
+        let header = size_of::<EthMRequestMut<0>>();
+
+        request.packet_success = 2;
+        assert_eq!(request.checked_success(size, size, 2), Some(2));
+        assert_eq!(request.checked_success(header, size, 2), Some(2));
+        assert_eq!(request.checked_success(0, size, 2), None);
+        assert_eq!(request.checked_success(header - 1, size, 2), None);
+        assert_eq!(request.checked_success(size + 1, size, 2), None);
+
+        // The counter is compared with the request, not with what the reply says about it.
+        request.packet_number = 3;
+        request.packet_success = 3;
+        assert_eq!(request.checked_success(size, size, 2), None);
+    }
+
+    #[test]
+    fn oid_request_covers_only_the_declared_length() {
+        let mut request = PacketOidData::new(HANDLE::default(), 0, [0u8; 32]);
+        let header = offset_of!(PacketOidData<[u8; 32]>, data);
+        assert_eq!(request.request_size(), Some(header + 32));
+        request.length = 6;
+        assert_eq!(request.request_size(), Some(header + 6));
+        request.length = 0;
+        assert_eq!(request.request_size(), None);
+        request.length = 33;
+        assert_eq!(request.request_size(), None);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn layout_matches_driver_header() {
+        assert_eq!(size_of::<TcpAdapterList>(), 8836);
+        assert_eq!(size_of::<IntermediateBuffer>(), 1566);
+        assert_eq!(size_of::<AdapterMode>(), 12);
+        assert_eq!(size_of::<AdapterEvent>(), 16);
+        assert_eq!(size_of::<EthRequest>(), 16);
+        assert_eq!(size_of::<EthMRequest<1>>(), 24);
+        assert_eq!(offset_of!(EthMRequest<1>, packets), 16);
+        assert_eq!(size_of::<RasLinkInformation>(), 2072);
+        assert_eq!(size_of::<RasLinks>(), 530436);
+        assert_eq!(offset_of!(PacketOidData<u32>, data), 16);
     }
 }

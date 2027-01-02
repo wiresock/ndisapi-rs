@@ -93,6 +93,9 @@ fn main() -> Result<()> {
         unsafe {
             WaitForSingleObject(event, u32::MAX);
         }
+        // Reset the event before reading the queue, not after it. A packet that arrives in between then
+        // signals the event again instead of losing its notification.
+        let _ = unsafe { ResetEvent(event) };
 
         // Read packets from the driver.
         let mut packets_read: usize;
@@ -162,7 +165,7 @@ fn main() -> Result<()> {
                 }
             }
 
-            if !to_mstcp.get_packet_number() > 0 {
+            if to_mstcp.get_packet_number() > 0 {
                 match driver.send_packets_to_mstcp::<PACKET_NUMBER>(&to_mstcp) {
                     Ok(_) => {}
                     Err(err) => println!("Error sending packet to mstcp. Error code = {err}"),
@@ -174,10 +177,6 @@ fn main() -> Result<()> {
                 break;
             }
         }
-
-        let _ = unsafe {
-            ResetEvent(event) // Reset the event to continue waiting for packets to arrive.
-        };
     }
 
     // Put the network interface into default mode.

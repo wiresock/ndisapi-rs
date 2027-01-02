@@ -85,6 +85,9 @@ fn main() -> Result<()> {
         unsafe {
             WaitForSingleObject(event, u32::MAX); // Wait for the event to finish before continuing.
         }
+        // Reset the event before reading the queue, not after it. A packet that arrives in between then
+        // signals the event again instead of losing its notification.
+        let _ = unsafe { ResetEvent(event) };
 
         loop {
             // Initialize EthPacketMut to pass to driver API
@@ -142,10 +145,6 @@ fn main() -> Result<()> {
                 break;
             }
         }
-
-        let _ = unsafe {
-            ResetEvent(event) // Reset the event to continue waiting for packets to arrive.
-        };
     }
 
     // Put the network interface into default mode.

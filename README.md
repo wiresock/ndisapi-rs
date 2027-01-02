@@ -21,7 +21,8 @@ Windows Packet Filter (WinpkFilter) is a high-performance, lightweight packet fi
 
 - Rust 1.89 or later for the library (Rust 1.91 or later to build examples)
 - Windows 10 or 11
-- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed (3.6.1 or later required for dynamic static-filter operations such as `add_packet_filter_*`, `insert_packet_filter`, and `remove_packet_filter`)
+- [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases) driver installed. This release targets driver 3.8.4. Static filters require 3.7.1 or later, because that version extended the filter structure. On earlier versions, the functions that read, set, add or insert filters fail with `ERROR_NOT_SUPPORTED`; use `ndisapi` 0.8 with 3.6.x drivers
+- A build that matches the bitness of Windows: 32-bit processes on 64-bit Windows are not supported
 
 ## Installation
 
@@ -29,8 +30,21 @@ Add the following to your `Cargo.toml` file:
 
 ```toml
 [dependencies]
-ndisapi = "0.8.0"
+ndisapi = "0.9.0"
 ```
+
+## Upgrading from 0.8
+
+- `StaticFilter` has the layout used by driver 3.7.1 and later. Code that builds it with a struct literal needs the new `process_id`, `unique_filter_id` and `reserved` fields; `StaticFilter::new` is unchanged.
+- `set_hw_packet_filter_event` takes the adapter handle as its first argument.
+- `read_packets_unsorted` takes `&mut` to the array of buffers, because the driver writes to them. For the same reason, `UnsortedReadRequest` holds a mutable reference, has a second lifetime parameter and is no longer `Copy` or `Clone`.
+- `AsyncNdisapiAdapter::read_packet` and `read_packets` keep waiting while the queue is empty and return other errors at once. A loop that retries on every error has to stop or pause instead.
+- `initialize_fast_io` and `add_secondary_fast_io` are `unsafe` and take a raw pointer, because the driver uses the section until the `Ndisapi` instance is dropped. The section must be aligned to four bytes, which `FastIoSection` does not guarantee because it is packed; other pointers fail with `ERROR_INVALID_PARAMETER`.
+- Requests that announce more packets or filters than they contain fail with `ERROR_INVALID_PARAMETER`, and so do empty `EthMRequest` and `EthMRequestMut` batches.
+- The `IphlpNetworkAdapterInfo` methods that add addresses, routes, default gateways and neighbor entries no longer report an object that already exists as added. They return `None`, and `add_routes_ipv4` and `add_routes_ipv6` leave it out of the result.
+- `add_ndp_entry_ipv4` and `add_ndp_entry_ipv6` now work; in 0.8 they always panicked. New entries are permanent and are marked neither as a router nor as unreachable.
+- Queries fail with `ERROR_INVALID_DATA` when the driver's reply is incomplete or contradicts itself, instead of returning zeros for the missing part. This includes adapter lists with a null handle or too many adapters.
+- Drivers since 3.8.2 report specific error codes where earlier ones returned `ERROR_INVALID_PARAMETER` for every failure. For example, reading from an empty queue now yields `ERROR_GEN_FAILURE`.
 
 ## Usage
 
@@ -74,7 +88,7 @@ Run any example from the repository root with `cargo run --example <name>`:
 - `async-packthru` — Asynchronous batched packet pass-through with live statistics table.
 - `unsorted-packthru` — Unsorted multi-adapter packet pass-through.
 - `filter` — Preconfigured static kernel filter scenarios (DNS, HTTP, ICMP, ARP, host blocking).
-- `firewall` — Interactive console firewall built on the kernel static filter API (requires WinpkFilter 3.6.1+; dynamic `block`/`allow` rules for IPv4/IPv6 CIDR and port ranges, live per-rule hit counters, filter cache control, and safe cleanup on exit).
+- `firewall` — Interactive console firewall built on the kernel static filter API (requires WinpkFilter 3.7.1+; switches the adapters to tunnel mode while it runs, dynamic `block`/`allow` rules for IPv4/IPv6 CIDR and port ranges, live per-rule hit counters, filter cache control, and safe cleanup on exit).
 
 ### Interactive Firewall Example
 
@@ -93,7 +107,7 @@ firewall> del 0
 firewall> quit
 ```
 
-`tcp`, `udp` and `icmp` rules match IPv4 only unless `--ipv6` or an IPv6 address is given; add the rule a second time with `--ipv6` to cover both. If the session modified the filter table, exiting clears the whole table, not only the rules added in that session, unless `--keep-rules` or `--allow-existing` was passed.
+`tcp`, `udp` and `icmp` rules match IPv4 only unless `--ipv6` or an IPv6 address is given; add the rule a second time with `--ipv6` to cover both. If the session modified the filter table, exiting clears the whole table, not only the rules added in that session, unless `--keep-rules` or `--allow-existing` was passed. Even then, the rules stay only while another program has the driver open, because the driver clears the table when the last program closes it. The adapters return to their previous mode on exit, unless another program has changed it since. The driver does not tell who has set a mode, so if another program sets the same tunnel mode on an adapter that the example filters, exiting switches it off. Rules apply only to adapters in tunnel mode.
 
 ## Demo
 

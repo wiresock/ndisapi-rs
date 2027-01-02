@@ -71,11 +71,14 @@ impl Win32EventStream {
             notif: Win32EventNotification::new(
                 event_handle,
                 Box::new(move |_| {
-                    ready.store(true, Ordering::SeqCst);
-                    waker.wake();
                     // Reconstruct HANDLE from the raw value
                     let handle = HANDLE(event_handle_raw as *mut c_void);
+                    // Reset the event before anyone is told about it. The other way round, the
+                    // woken task could drain the queue and go back to waiting, and the reset would
+                    // then erase the signal for a packet that arrived in between.
                     let _ = unsafe { ResetEvent(handle) };
+                    ready.store(true, Ordering::SeqCst);
+                    waker.wake();
                 }),
             )?,
         })

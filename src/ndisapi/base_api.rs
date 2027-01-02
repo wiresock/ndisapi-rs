@@ -6,10 +6,11 @@
 //! handling hardware packet filters, and managing events related to adapter list changes
 //! and WAN connections.
 
-use std::mem::{size_of, MaybeUninit};
+use std::mem::{offset_of, size_of, MaybeUninit};
 
-use windows::{core::Result, Win32::Foundation::HANDLE, Win32::System::IO::DeviceIoControl};
+use windows::{core::Result, Win32::Foundation::HANDLE};
 
+use super::io_control::{expect_bytes, invalid_data, invalid_parameter};
 use super::Ndisapi;
 use crate::driver::*;
 use crate::ndisapi::defs::*;
@@ -37,21 +38,12 @@ impl Ndisapi {
             ..Default::default()
         };
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_GET_ADAPTER_MODE,
-                Some(&adapter_mode as *const AdapterMode as *const std::ffi::c_void),
-                size_of::<AdapterMode>() as u32,
-                Some(&mut adapter_mode as *mut AdapterMode as *mut std::ffi::c_void),
-                size_of::<AdapterMode>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(adapter_mode.flags),
-            Err(e) => Err(e),
-        }
+        // SAFETY: every byte pattern is a valid `AdapterMode`.
+        let bytes_returned =
+            unsafe { self.control_inout(IOCTL_NDISRD_GET_ADAPTER_MODE, &mut adapter_mode)? };
+        expect_bytes(bytes_returned, size_of::<AdapterMode>())?;
+
+        Ok(adapter_mode.flags)
     }
 
     /// This method takes an adapter handle as an argument and returns a Result containing
@@ -73,6 +65,8 @@ impl Ndisapi {
 
         // SAFETY: `T` is `u32`, a plain-old-data type for which every byte pattern is valid.
         unsafe { self.ndis_get_request::<_>(&mut oid)? };
+        // A shorter reply is valid for the request in general, but leaves the filter incomplete.
+        expect_bytes(oid.length as usize, size_of::<u32>())?;
 
         Ok(oid.data)
     }
@@ -94,20 +88,14 @@ impl Ndisapi {
     /// * `Result<()>` - A Result containing an empty tuple if the query was successful,
     ///   or an error if it failed.
     pub fn get_ras_links(&self, adapter_handle: HANDLE, ras_links: &mut RasLinks) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_GET_RAS_LINKS,
-                Some(&adapter_handle as *const HANDLE as *const std::ffi::c_void),
-                size_of::<HANDLE>() as u32,
-                Some(ras_links as *const RasLinks as *mut std::ffi::c_void),
-                size_of::<RasLinks>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
+        // SAFETY: every byte pattern is a valid `RasLinks`.
+        let bytes_returned =
+            unsafe { self.control_in_out(IOCTL_NDISRD_GET_RAS_LINKS, &adapter_handle, ras_links)? };
+
+        if ras_links.is_reply_valid(bytes_returned) {
+            Ok(())
+        } else {
+            Err(invalid_data())
         }
     }
 
@@ -120,55 +108,48 @@ impl Ndisapi {
     /// * `Result<Vec<NetworkAdapterInfo>>` - A Result containing a vector of NetworkAdapterInfo
     ///   structs representing the available network interfaces if the query was successful,
     ///   or an error if it failed.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ERROR_INVALID_DATA` if the reply is incomplete, announces more adapters than the list
+    /// can hold, or contains a null adapter handle, which a static filter would apply to all adapters.
     pub fn get_tcpip_bound_adapters_info(&self) -> Result<Vec<NetworkAdapterInfo>> {
-        let mut adapters: MaybeUninit<TcpAdapterList> = ::std::mem::MaybeUninit::uninit();
+        // SAFETY: `TcpAdapterList` holds only integers and handles, for which zero is valid.
+        let mut adapters: TcpAdapterList = unsafe { std::mem::zeroed() };
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_GET_TCPIP_INTERFACES,
-                None,
-                0,
-                Some(adapters.as_mut_ptr() as _),
-                size_of::<TcpAdapterList>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => {
-                let mut result = Vec::new();
-                let adapters = unsafe { adapters.assume_init() };
+        // SAFETY: every byte pattern is a valid `TcpAdapterList`.
+        let bytes_returned =
+            unsafe { self.control_inout(IOCTL_NDISRD_GET_TCPIP_INTERFACES, &mut adapters)? };
+        expect_bytes(bytes_returned, size_of::<TcpAdapterList>())?;
 
-                // Clamp the driver-reported count to the static capacity of the list. A malformed
-                // or version-mismatched driver response could otherwise drive the loop past the
-                // bounds of the fixed-size arrays and panic.
-                let adapter_count = (adapters.adapter_count as usize).min(ADAPTER_LIST_SIZE);
-
-                for i in 0..adapter_count {
-                    // Adapter names are NUL-terminated C strings inside a fixed-size buffer.
-                    // Convert only the bytes up to the first NUL so any garbage following the
-                    // terminator is ignored, and use a lossy conversion so a non-UTF-8 name from
-                    // the driver cannot panic the enumeration.
-                    let name_bytes = &adapters.adapter_name_list[i];
-                    let name_len = name_bytes
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(name_bytes.len());
-                    let adapter_name =
-                        String::from_utf8_lossy(&name_bytes[..name_len]).into_owned();
-                    let next = NetworkAdapterInfo::new(
-                        adapter_name,
-                        adapters.adapter_handle[i],
-                        adapters.adapter_medium_list[i],
-                        adapters.current_address[i],
-                        adapters.mtu[i],
-                    );
-                    result.push(next);
-                }
-                Ok(result)
-            }
-            Err(e) => Err(e),
+        let adapter_count = adapters.adapter_count as usize;
+        if adapter_count > ADAPTER_LIST_SIZE
+            || (0..adapter_count).any(|i| adapters.adapter_handle[i].0.is_null())
+        {
+            return Err(invalid_data());
         }
+
+        let mut result = Vec::with_capacity(adapter_count);
+        for i in 0..adapter_count {
+            // Adapter names are NUL-terminated C strings inside a fixed-size buffer.
+            // Convert only the bytes up to the first NUL so any garbage following the
+            // terminator is ignored, and use a lossy conversion so a non-UTF-8 name from
+            // the driver cannot panic the enumeration.
+            let name_bytes = &adapters.adapter_name_list[i];
+            let name_len = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            let adapter_name = String::from_utf8_lossy(&name_bytes[..name_len]).into_owned();
+            result.push(NetworkAdapterInfo::new(
+                adapter_name,
+                adapters.adapter_handle[i],
+                adapters.adapter_medium_list[i],
+                adapters.current_address[i],
+                adapters.mtu[i],
+            ));
+        }
+        Ok(result)
     }
 
     /// This method retrieves the version of the NDIS filter driver currently running on the
@@ -182,25 +163,16 @@ impl Ndisapi {
     pub fn get_version(&self) -> Result<Version> {
         let mut version = u32::MAX;
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_GET_VERSION,
-                Some(&mut version as *mut u32 as _),
-                size_of::<u32>() as u32,
-                Some(&mut version as *mut u32 as _),
-                size_of::<u32>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(Version {
-                major: (version & (0xF000)) >> 12,
-                minor: (version & (0xFF000000)) >> 24,
-                revision: (version & (0xFF0000)) >> 16,
-            }),
-            Err(e) => Err(e),
-        }
+        // SAFETY: every byte pattern is a valid `u32`.
+        let bytes_returned = unsafe { self.control_inout(IOCTL_NDISRD_GET_VERSION, &mut version)? };
+        // Without this check, the initial value would pass for a very recent driver.
+        expect_bytes(bytes_returned, size_of::<u32>())?;
+
+        Ok(Version {
+            major: (version & (0xF000)) >> 12,
+            minor: (version & (0xFF000000)) >> 24,
+            revision: (version & (0xFF0000)) >> 16,
+        })
     }
 
     /// This function is used to obtain various parameters of the network adapter, such as the
@@ -223,29 +195,28 @@ impl Ndisapi {
     ///
     /// # Safety
     ///
-    /// The driver writes `size_of::<PacketOidData<T>>()` bytes back into `*oid_request` through
-    /// `DeviceIoControl`, overwriting the `data: T` field with arbitrary bytes. The caller must
+    /// The driver overwrites the first `length` bytes of the `data: T` field with arbitrary bytes. The caller must
     /// guarantee that `T` is a "plain old data" type for which **every** byte pattern is a valid
     /// value — for example integers or `#[repr(C)]` structs/arrays composed solely of such
     /// types. Using a `T` that has validity invariants (`bool`, `char`, enums, references,
     /// `NonZero*`, …) or that owns resources / implements `Drop` (`String`, `Vec`, `Box`, …) is
     /// undefined behavior.
     pub unsafe fn ndis_get_request<T>(&self, oid_request: &mut PacketOidData<T>) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_NDIS_GET_REQUEST,
-                Some(oid_request as *const PacketOidData<T> as *const std::ffi::c_void),
-                size_of::<PacketOidData<T>>() as u32,
-                Some(oid_request as *const PacketOidData<T> as *mut std::ffi::c_void),
-                size_of::<PacketOidData<T>>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
+        let size = oid_request.request_size().ok_or_else(invalid_parameter)?;
+        let requested = oid_request.length;
+
+        // SAFETY: the caller guarantees that every byte pattern is a valid `T`.
+        let bytes_returned =
+            unsafe { self.control_inout_sized(IOCTL_NDISRD_NDIS_GET_REQUEST, oid_request, size)? };
+
+        // The reply can be shorter than requested, but not longer, and it must contain all the data
+        // that it announces.
+        let length = oid_request.length;
+        let data_size = bytes_returned.checked_sub(offset_of!(PacketOidData<T>, data));
+        if length > requested || data_size.is_none_or(|size| size < length as usize) {
+            return Err(invalid_data());
         }
+        Ok(())
     }
 
     /// This function is used to set various parameters of the network adapter, such as the
@@ -268,26 +239,29 @@ impl Ndisapi {
     ///
     /// # Safety
     ///
-    /// The entire `PacketOidData<T>` (including the `data: T` field) is copied to the driver as
-    /// raw bytes. The caller must ensure `T` is a "plain old data" type so that no uninitialized
+    /// The first `length` bytes of the `data: T` field are copied to the driver as raw bytes. The caller must ensure `T` is a "plain old data" type so that no uninitialized
     /// padding or values with validity invariants are exposed. Passing a type that owns
     /// resources or implements `Drop` (`String`, `Vec`, `Box`, …) is undefined behavior.
     pub unsafe fn ndis_set_request<T>(&self, oid_request: &PacketOidData<T>) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_NDIS_SET_REQUEST,
-                Some(oid_request as *const PacketOidData<T> as *const std::ffi::c_void),
-                size_of::<PacketOidData<T>>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
+        let size = oid_request.request_size().ok_or_else(invalid_parameter)?;
+
+        // The driver uses the request as the output buffer too, so hand it a private copy instead
+        // of letting it write through a shared reference. `MaybeUninit` keeps `T` from being
+        // dropped or interpreted once the driver has written to it.
+        let mut request = MaybeUninit::<PacketOidData<T>>::uninit();
+
+        // SAFETY: both pointers are valid for one `PacketOidData<T>`, `MaybeUninit` accepts whatever
+        // the driver writes back, and `length` is initialized by the copy.
+        let length = unsafe {
+            std::ptr::copy_nonoverlapping(oid_request, request.as_mut_ptr(), 1);
+            self.control_inout_sized(IOCTL_NDISRD_NDIS_SET_REQUEST, &mut request, size)?;
+            (&raw const (*request.as_ptr()).length).read_unaligned()
+        };
+
+        if length > oid_request.length {
+            return Err(invalid_data());
         }
+        Ok(())
     }
 
     /// The user application should create a Win32 event (with the `CreateEvent` API call) and pass
@@ -303,22 +277,12 @@ impl Ndisapi {
     ///
     /// * `Result<()>` - A Result indicating whether setting the event was successful or not.
     ///   On success, returns `Ok(())`. On failure, returns an error.
+    ///
+    /// A non-null handle must grant `EVENT_MODIFY_STATE` access. If it does not, the call fails and the
+    /// previously registered event stays in effect.
     pub fn set_adapter_list_change_event(&self, event_handle: HANDLE) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SET_ADAPTER_EVENT,
-                Some(&event_handle as *const HANDLE as *const std::ffi::c_void),
-                size_of::<HANDLE>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request carries a plain handle value.
+        unsafe { self.control_in(IOCTL_NDISRD_SET_ADAPTER_EVENT, &event_handle) }
     }
 
     /// Sets the packet filter mode for the selected network interface.
@@ -345,21 +309,8 @@ impl Ndisapi {
             flags,
         };
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SET_ADAPTER_MODE,
-                Some(&adapter_mode as *const AdapterMode as *const std::ffi::c_void),
-                size_of::<AdapterMode>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_SET_ADAPTER_MODE, &adapter_mode) }
     }
 
     /// This method allows setting the hardware packet filter mode for the specified network interface by calling
@@ -388,28 +339,28 @@ impl Ndisapi {
     ///
     /// # Arguments
     ///
+    /// * `adapter_handle`: A `HANDLE` to the network interface to watch.
     /// * `event_handle`: A `HANDLE` to the Win32 event created by the user application.
     ///
     /// # Returns
     ///
     /// * `Result<()>` - A Result indicating whether setting the hardware packet filter event was successful or not.
     ///   On success, returns `Ok(())`. On failure, returns an error.
-    pub fn set_hw_packet_filter_event(&self, event_handle: HANDLE) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SET_ADAPTER_HWFILTER_EVENT,
-                Some(&event_handle as *const HANDLE as *const std::ffi::c_void),
-                size_of::<HANDLE>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+    ///
+    /// A non-null handle must grant `EVENT_MODIFY_STATE` access. If it does not, the call fails and the
+    /// previously registered event stays in effect.
+    pub fn set_hw_packet_filter_event(
+        &self,
+        adapter_handle: HANDLE,
+        event_handle: HANDLE,
+    ) -> Result<()> {
+        let adapter_event = AdapterEvent {
+            adapter_handle,
+            event_handle,
+        };
+
+        // SAFETY: the request contains no pointers.
+        unsafe { self.control_in(IOCTL_NDISRD_SET_ADAPTER_HWFILTER_EVENT, &adapter_event) }
     }
 
     /// This method allows setting a Win32 event that will be signaled by the filter driver when a WAN connection
@@ -423,22 +374,12 @@ impl Ndisapi {
     ///
     /// * `Result<()>` - A Result indicating whether setting the WAN event was successful or not. On success,
     ///   returns `Ok(())`. On failure, returns an error.
+    ///
+    /// A non-null handle must grant `EVENT_MODIFY_STATE` access. If it does not, the call fails and the
+    /// previously registered event stays in effect.
     pub fn set_wan_event(&self, event_handle: HANDLE) -> Result<()> {
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_SET_WAN_EVENT,
-                Some(&event_handle as *const HANDLE as *const std::ffi::c_void),
-                size_of::<HANDLE>() as u32,
-                None,
-                0,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        // SAFETY: the request carries a plain handle value.
+        unsafe { self.control_in(IOCTL_NDISRD_SET_WAN_EVENT, &event_handle) }
     }
 
     /// Retrieves the effective size of the Windows Packet Filter internal intermediate buffer pool.
@@ -449,24 +390,14 @@ impl Ndisapi {
     ///   is the size of the intermediate buffer pool. Otherwise, returns an `Err` with the error code.
     ///
     /// This function retrieves the size of the intermediate buffer pool used by the driver.
-    /// It uses `DeviceIoControl` with the `IOCTL_NDISRD_QUERY_IB_POOL_SIZE` code to perform the operation.
     pub fn get_intermediate_buffer_pool_size(&self) -> Result<u32> {
         let mut pool_size: u32 = 0;
 
-        match unsafe {
-            DeviceIoControl(
-                self.driver_handle,
-                IOCTL_NDISRD_QUERY_IB_POOL_SIZE,
-                None,
-                0,
-                Some(&mut pool_size as *mut u32 as _),
-                size_of::<u32>() as u32,
-                None,
-                None,
-            )
-        } {
-            Ok(_) => Ok(pool_size),
-            Err(e) => Err(e),
-        }
+        // SAFETY: every byte pattern is a valid `u32`.
+        let bytes_returned =
+            unsafe { self.control_inout(IOCTL_NDISRD_QUERY_IB_POOL_SIZE, &mut pool_size)? };
+        expect_bytes(bytes_returned, size_of::<u32>())?;
+
+        Ok(pool_size)
     }
 }
